@@ -269,8 +269,8 @@ class ValidatorUtilTest {
     }
 
     @Test
-    @DisplayName("validateClientConfig: PLUGIN 需要 openApiEndpoint 和 pluginName")
-    void validateClientConfig_Plugin_ShouldRequireEndpointAndName() {
+    @DisplayName("validateClientConfig: PLUGIN 需要 pluginName")
+    void validateClientConfig_Plugin_ShouldRequireName() {
         IDaaSClientConfig config = createValidBaseConfig();
         IdentityAuthenticationConfiguration authnConfig = new IdentityAuthenticationConfiguration();
         authnConfig.setAuthnMethod(TokenAuthnMethod.PLUGIN);
@@ -279,7 +279,7 @@ class ValidatorUtilTest {
         ConfigException exception = assertThrows(ConfigException.class, () ->
                 ValidatorUtil.validateClientConfig(config)
         );
-        assertEquals(ErrorCode.OPEN_API_ENDPOINT_NOT_FOUND.getCode(), exception.getErrorCode());
+        assertEquals(ErrorCode.PLUGIN_NAME_NOT_FOUND.getCode(), exception.getErrorCode());
     }
 
     // ==================== validateHttpConfig 测试 ====================
@@ -359,6 +359,8 @@ class ValidatorUtilTest {
         token.setIdToken("id-token");
         token.setRefreshToken("refresh-token");
 
+        assertDoesNotThrow(() -> ValidatorUtil.validateLocalToken(token));
+        token.setTokenType("bearer"); // 0.0.8 persisted the server spelling.
         assertDoesNotThrow(() -> ValidatorUtil.validateLocalToken(token));
     }
 

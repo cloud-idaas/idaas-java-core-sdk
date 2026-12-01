@@ -1,6 +1,8 @@
 package com.cloud_idaas.core.factory;
 
+import com.cloud_idaas.core.cache.StaleValueBehavior;
 import com.cloud_idaas.core.config.HttpConfiguration;
+import com.cloud_idaas.core.credential.IDaaSTokenResponse;
 import com.cloud_idaas.core.http.HttpClientFactory;
 import com.cloud_idaas.core.config.IDaaSClientConfig;
 import com.cloud_idaas.core.config.IdentityAuthenticationConfiguration;
@@ -81,6 +83,10 @@ public class IDaaSCredentialProviderFactory {
      *                   the environment variable and then the default path
      */
     public static void init(String configPath) {
+        initialize(() -> parseClientConfig(ConfigReader.getConfigAsString(configPath)));
+    }
+
+    private static void initialize(java.util.function.Supplier<IDaaSClientConfig> source) {
         for (;;) {
             PluginInitialization waiting;
             PluginInitialization plugin = null;
@@ -91,23 +97,28 @@ public class IDaaSCredentialProviderFactory {
                         LOGGER.info("IDaaS Credential Provider Factory has been initialized.");
                         return;
                     }
-                    final String content = ConfigReader.getConfigAsString(configPath);
                     try {
-                        IDAAS_CLIENT_CONFIG.assign(parseClientConfig(content));
+                        IDAAS_CLIENT_CONFIG.assign(java.util.Objects.requireNonNull(source.get(), "configuration"));
                         validateConfig(IDAAS_CLIENT_CONFIG);
+                        requireAuthenticationMethod(IDAAS_CLIENT_CONFIG.getAuthnConfiguration());
                         normalizeConfig(IDAAS_CLIENT_CONFIG);
                         publishConfigReadSnapshot();
                         INITIALIZED.set(true);
                     } catch (Exception e) {
                         reset();
                         String message = "IDaaS Credential Provider Factory init failed.";
-                        if (e instanceof ConfigException
-                                && ("RemovedClientDeployEnvironment".equals(((ConfigException) e).getErrorCode())
-                                || "InvalidConfigContent".equals(((ConfigException) e).getErrorCode())
-                                || "InvalidAuthenticationIdentity".equals(((ConfigException) e).getErrorCode())
-                                || ErrorCode.UNSUPPORTED_AUTHENTICATION_METHOD.getCode().equals(((ConfigException) e).getErrorCode())
-                                || ErrorCode.UNSUPPORTED_CLIENT_DEPLOY_ENVIRONMENT.getCode().equals(((ConfigException) e).getErrorCode()))) {
-                            message += " " + e.getMessage();
+                        if (e instanceof ConfigException) {
+                            String code = ((ConfigException) e).getErrorCode();
+                            if (ErrorCode.INVALID_USER_AGENT.getCode().equals(code) || ErrorCode.UNSAFE_TLS_CONFIGURATION.getCode().equals(code)
+                                    || ErrorCode.CONFLICTING_TLS_CONFIGURATION.getCode().equals(code) || ErrorCode.TRANSPORT_REINJECTION_REQUIRED.getCode().equals(code)) {
+                                throw (ConfigException) e;
+                            }
+                            if ("RemovedClientDeployEnvironment".equals(code) || "InvalidConfigContent".equals(code)
+                                    || "InvalidAuthenticationIdentity".equals(code) || ErrorCode.INVALID_STALE_VALUE_BEHAVIOR.getCode().equals(code)
+                                    || ErrorCode.UNSUPPORTED_AUTHENTICATION_METHOD.getCode().equals(code)
+                                    || ErrorCode.UNSUPPORTED_CLIENT_DEPLOY_ENVIRONMENT.getCode().equals(code)) {
+                                message += " " + e.getMessage();
+                            }
                         }
                         throw new ConfigException(ErrorCode.IDAAS_CREDENTIAL_PROVIDER_FACTORY_NOT_INIT.getCode(), message, e);
                     }
@@ -223,13 +234,15 @@ public class IDaaSCredentialProviderFactory {
             throw new ConfigException("InvalidConfigContent", "IDaaS configuration must be a non-empty JSON object.");
         }
         com.google.gson.JsonObject root = document.getAsJsonObject();
+        validateEnumInput(root, "staleValueBehavior", com.cloud_idaas.core.cache.StaleValueBehavior.class,
+                ErrorCode.INVALID_STALE_VALUE_BEHAVIOR.getCode());
         com.google.gson.JsonElement authentication = root.get("authnConfiguration");
         if (authentication != null && authentication.isJsonObject()) {
             com.google.gson.JsonObject auth = authentication.getAsJsonObject();
             validateEnumInput(auth, "authnMethod", TokenAuthnMethod.class,
-                    ErrorCode.UNSUPPORTED_AUTHENTICATION_METHOD.getCode(), true);
+                    ErrorCode.UNSUPPORTED_AUTHENTICATION_METHOD.getCode());
             validateEnumInput(auth, "identityType", AuthenticationIdentityEnum.class,
-                    "InvalidAuthenticationIdentity", true);
+                    "InvalidAuthenticationIdentity");
             com.google.gson.JsonElement environment = auth.get("clientDeployEnvironment");
             if (environment != null && environment.isJsonPrimitive()
                     && environment.getAsJsonPrimitive().isString()
@@ -240,14 +253,14 @@ public class IDaaSCredentialProviderFactory {
             com.google.gson.JsonElement method = auth.get("authnMethod");
             if (method != null && ("PKCS7".equals(method.getAsString()) || "OIDC".equals(method.getAsString()))) {
                 validateEnumInput(auth, "clientDeployEnvironment", ClientDeployEnvironmentEnum.class,
-                        ErrorCode.UNSUPPORTED_CLIENT_DEPLOY_ENVIRONMENT.getCode(), false);
+                        ErrorCode.UNSUPPORTED_CLIENT_DEPLOY_ENVIRONMENT.getCode());
             }
         }
         return JSONUtil.parseObject(content, IDaaSClientConfig.class);
     }
 
     private static <E extends Enum<E>> void validateEnumInput(com.google.gson.JsonObject auth, String field,
-                                                              Class<E> type, String errorCode, boolean rejectUnknown) {
+                                                              Class<E> type, String errorCode) {
         if (!auth.has(field)) return; // Preserve defaults when a field is omitted.
         com.google.gson.JsonElement input = auth.get(field);
         String suggestion = null;
@@ -258,11 +271,9 @@ public class IDaaSCredentialProviderFactory {
                 if (candidate.name().equalsIgnoreCase(value.trim())) suggestion = candidate.name();
             }
         }
-        if (rejectUnknown || suggestion != null) {
-            // Only enum names from SDK constants may enter the message, never raw configuration values.
-            throw new ConfigException(errorCode, "Invalid " + field + "; expected an exact enum name."
-                    + (suggestion == null ? "" : " Did you mean '" + suggestion + "'?"));
-        }
+        // Only enum names from SDK constants may enter the message, never raw configuration values.
+        throw new ConfigException(errorCode, "Invalid " + field + "; expected an exact enum name."
+                + (suggestion == null ? "" : " Did you mean '" + suggestion + "'?"));
     }
 
     /**
@@ -302,25 +313,30 @@ public class IDaaSCredentialProviderFactory {
         }
 
         initHumanCredentialProvider();
-        getIDaaSCredentialProvider(IDAAS_CLIENT_CONFIG.getScope());
+        prepareCredentialCreation(null, true).get();
         if (IDAAS_CLIENT_CONFIG.getAuthnConfiguration().getAuthnMethod() != TokenAuthnMethod.PLUGIN) {
-            getIDaaSTokenExchangeCredentialProvider(IDAAS_CLIENT_CONFIG.getScope());
+            cachedExchangeProvider(IDAAS_CLIENT_CONFIG.getScope());
         }
     }
 
     private static void initHumanCredentialProvider() {
-        // If the identity type is human, trigger login in the Init method, so that authentication is completed when the application starts.
-        IdentityAuthenticationConfiguration authenticationConfiguration = IDAAS_CLIENT_CONFIG.getAuthnConfiguration();
-        if (authenticationConfiguration.getIdentityType() == AuthenticationIdentityEnum.HUMAN) {
+        if (IDAAS_CLIENT_CONFIG.getAuthnConfiguration().getIdentityType() == AuthenticationIdentityEnum.HUMAN) {
+            humanOidcTokenProvider().getOidcToken();
+        }
+    }
+
+    private static OidcTokenProvider humanOidcTokenProvider() {
+        if (HUMAN_FEDERATE_CREDENTIAL_OIDC_TOKEN_PROVIDER == null) {
+            IdentityAuthenticationConfiguration authenticationConfiguration = IDAAS_CLIENT_CONFIG.getAuthnConfiguration();
             HUMAN_FEDERATE_CREDENTIAL_OIDC_TOKEN_PROVIDER = HumanFederatedOidcTokenProvider.builder()
+                    .staleValueBehavior(IDAAS_CLIENT_CONFIG.getStaleValueBehavior())
                     .clientId(authenticationConfiguration.getHumanAuthenticateClientId())
                     .tokenEndpoint(IDAAS_CLIENT_CONFIG.getTokenEndpoint())
                     .deviceAuthorizationEndpoint(IDAAS_CLIENT_CONFIG.getDeviceAuthorizationEndpoint())
                     .build();
 
-            // Support local refresh token refresh later to achieve 30-day single login per device for users
-            HUMAN_FEDERATE_CREDENTIAL_OIDC_TOKEN_PROVIDER.getOidcToken();
         }
+        return HUMAN_FEDERATE_CREDENTIAL_OIDC_TOKEN_PROVIDER;
     }
 
     /**
@@ -331,6 +347,12 @@ public class IDaaSCredentialProviderFactory {
      * @param authenticationConfig the client configuration to initialize with
      */
     public static void init(IDaaSClientConfig authenticationConfig) {
+        initialize(() -> authenticationConfig);
+    }
+
+    /** Configures the factory without authenticating. NONE permits configuration reads only;
+     * credential and token exchange provider lookups require an explicit authentication method. */
+    public static void configure(IDaaSClientConfig authenticationConfig) {
         for (;;) {
             PluginInitialization waiting;
             synchronized (IDaaSCredentialProviderFactory.class) {
@@ -351,7 +373,7 @@ public class IDaaSCredentialProviderFactory {
         }
 
         try {
-            IDAAS_CLIENT_CONFIG.assign(authenticationConfig);
+            IDAAS_CLIENT_CONFIG.assign(java.util.Objects.requireNonNull(authenticationConfig, "configuration"));
             validateConfig(IDAAS_CLIENT_CONFIG);
             normalizeConfig(IDAAS_CLIENT_CONFIG);
             HTTP_CONFIG_SNAPSHOT = IDAAS_CLIENT_CONFIG.getHttpConfiguration() == null
@@ -412,6 +434,8 @@ public class IDaaSCredentialProviderFactory {
 
     private static void validateConfig(IDaaSClientConfig clientConfig) {
         ValidatorUtil.validateBaseConfig(clientConfig);
+        ValidatorUtil.validateConfigNotNull(clientConfig.getStaleValueBehavior(), ErrorCode.INVALID_STALE_VALUE_BEHAVIOR.getCode(),
+                "Invalid staleValueBehavior; expected an exact refresh policy name.");
         ValidatorUtil.validateConfigNotNull(clientConfig.getAuthnConfiguration().getAuthnMethod(),
                 ErrorCode.UNSUPPORTED_AUTHENTICATION_METHOD.getCode(), "Invalid authnMethod; expected an exact enum name.");
         ValidatorUtil.validateConfigNotNull(clientConfig.getAuthnConfiguration().getIdentityType(),
@@ -436,7 +460,12 @@ public class IDaaSCredentialProviderFactory {
     }
 
     private static IDaaSCredentialProvider getCredentialProvider(String requestedScope, boolean useDefaultScope) {
-        return prepareCredentialCreation(requestedScope, useDefaultScope).get();
+        CredentialCreation creation;
+        synchronized (IDaaSCredentialProviderFactory.class) {
+            ensureProviderLookupIdentity();
+            creation = prepareCredentialCreation(requestedScope, useDefaultScope);
+        }
+        return creation.get();
     }
 
     private static CredentialCreation prepareCredentialCreation(String requestedScope, boolean useDefaultScope) {
@@ -445,8 +474,7 @@ public class IDaaSCredentialProviderFactory {
         final ConcurrentMap<String, FutureTask<IDaaSCredentialProvider>> creations;
         synchronized (IDaaSCredentialProviderFactory.class) {
             ensureInitialized();
-            scope = useDefaultScope ? IDAAS_CLIENT_CONFIG.getScope() : requestedScope;
-            ScopeUtil.validateScope(scope);
+            scope = ScopeUtil.canonicalScope(useDefaultScope ? IDAAS_CLIENT_CONFIG.getScope() : requestedScope);
             IDaaSCredentialProvider cached = CREDENTIAL_PROVIDERS.get(scope);
             if (cached != null) {
                 return new CredentialCreation(cached);
@@ -555,12 +583,18 @@ public class IDaaSCredentialProviderFactory {
 
     private static IDaaSCredentialProvider createCredentialProvider(String scope) {
         IdentityAuthenticationConfiguration authnConfig = IDAAS_CLIENT_CONFIG.getAuthnConfiguration();
-        IDaaSMachineCredentialProvider credentialProvider = IDaaSMachineCredentialProvider.builder()
+        requireAuthenticationMethod(authnConfig);
+        IDaaSMachineCredentialProvider.IDaaSMachineCredentialProviderBuilder builder = IDaaSMachineCredentialProvider.builder()
                 .clientId(IDAAS_CLIENT_CONFIG.getClientId())
                 .scope(scope)
                 .tokenEndpoint(IDAAS_CLIENT_CONFIG.getTokenEndpoint())
-                .authnMethod(authnConfig.getAuthnMethod())
-                .build();
+                .staleValueBehavior(IDAAS_CLIENT_CONFIG.getStaleValueBehavior())
+                .authnMethod(authnConfig.getAuthnMethod());
+        if (authnConfig.getAuthnMethod() == TokenAuthnMethod.PLUGIN) {
+            IDaaSClientConfig identity = CONFIG_READ_SNAPSHOT;
+            builder.pluginTokenLookup((name, requestedScope) -> PluginIdentityScope.invoke(identity, name, requestedScope));
+        }
+        IDaaSMachineCredentialProvider credentialProvider = builder.build();
         TokenAuthnMethod authnMethod = authnConfig.getAuthnMethod();
 
         String privateKeyEnvVarName;
@@ -589,54 +623,11 @@ public class IDaaSCredentialProviderFactory {
                 break;
             case PKCS7:
                 credentialProvider.setApplicationFederatedCredentialName(authnConfig.getApplicationFederatedCredentialName());
-                if (authnConfig.getClientDeployEnvironment() == ClientDeployEnvironmentEnum.ALIBABA_CLOUD_ECS) {
-                    AlibabaCloudEcsAttestedDocumentProvider documentProvider = AlibabaCloudEcsAttestedDocumentProvider.builder()
-                            .idaasInstanceId(IDAAS_CLIENT_CONFIG.getIdaasInstanceId())
-                            .build();
-                    credentialProvider.setAttestedDocumentProvider(documentProvider);
-                } else if (authnConfig.getClientDeployEnvironment() == ClientDeployEnvironmentEnum.AWS_EC2) {
-                    AwsEc2Pkcs7AttestedDocumentProvider documentProvider = AwsEc2Pkcs7AttestedDocumentProvider.builder()
-                            .build();
-                    credentialProvider.setAttestedDocumentProvider(documentProvider);
-                }
+                credentialProvider.setAttestedDocumentProvider(resolveAttestedDocument(authnConfig));
                 break;
             case OIDC:
                 credentialProvider.setApplicationFederatedCredentialName(authnConfig.getApplicationFederatedCredentialName());
-                if (authnConfig.getClientDeployEnvironment() == ClientDeployEnvironmentEnum.KUBERNETES) {
-                    String oidcTokenFilePath = authnConfig.getOidcTokenFilePath();
-                    if (StringUtil.isEmpty(oidcTokenFilePath) && StringUtil.isNotEmpty(authnConfig.getOidcTokenFilePathEnvVarName())) {
-                        oidcTokenFilePath = System.getenv(authnConfig.getOidcTokenFilePathEnvVarName());
-                    }
-
-                    if (StringUtil.isEmpty(oidcTokenFilePath)) {
-                        oidcTokenFilePath = AuthenticationConstants.KUBERNETES_SERVICE_ACCOUNT_TOKEN_PATH;
-                    }
-                    OidcTokenProvider oidcTokenProvider = KubernetesOidcTokenProvider.builder().oidcTokenFilePath(oidcTokenFilePath).build();
-                    credentialProvider.setOidcTokenProvider(oidcTokenProvider);
-                } else if (authnConfig.getClientDeployEnvironment() == ClientDeployEnvironmentEnum.AWS_EKS) {
-                    String oidcTokenFilePath = resolveCloudOidcTokenFilePath(authnConfig,
-                            AuthenticationConstants.AWS_EKS_OIDC_TOKEN_PATH_ENV,
-                            AuthenticationConstants.AWS_EKS_OIDC_TOKEN_DEFAULT_PATH);
-                    OidcTokenProvider oidcTokenProvider = AwsEksOidcTokenProvider.builder().oidcTokenFilePath(oidcTokenFilePath).build();
-                    credentialProvider.setOidcTokenProvider(oidcTokenProvider);
-                } else if (authnConfig.getClientDeployEnvironment() == ClientDeployEnvironmentEnum.ALIBABA_CLOUD_ACK) {
-                    String oidcTokenFilePath = resolveCloudOidcTokenFilePath(authnConfig,
-                            AuthenticationConstants.ALIBABA_CLOUD_ACK_OIDC_TOKEN_PATH_ENV,
-                            AuthenticationConstants.ALIBABA_CLOUD_ACK_OIDC_TOKEN_DEFAULT_PATH);
-                    OidcTokenProvider oidcTokenProvider = AlibabaCloudAckOidcTokenProvider.builder().oidcTokenFilePath(oidcTokenFilePath).build();
-                    credentialProvider.setOidcTokenProvider(oidcTokenProvider);
-                } else if (authnConfig.getClientDeployEnvironment() == ClientDeployEnvironmentEnum.GOOGLE_VM) {
-                    GcpVmOidcTokenProvider oidcTokenProvider = GcpVmOidcTokenProvider.builder()
-                            // audience 取 issuer 的 origin（scheme://host[:port]）
-                            .audience(resolveGcpAudience())
-                            .build();
-                    credentialProvider.setOidcTokenProvider(oidcTokenProvider);
-                } else if (authnConfig.getClientDeployEnvironment() == ClientDeployEnvironmentEnum.COMPUTER) {
-                    credentialProvider.setOidcTokenProvider(HUMAN_FEDERATE_CREDENTIAL_OIDC_TOKEN_PROVIDER);
-                } else {
-                    throw new ConfigException(ErrorCode.UNSUPPORTED_CLIENT_DEPLOY_ENVIRONMENT.getCode(), "Unsupported client deploy environment:" +
-                            authnConfig.getClientDeployEnvironment());
-                }
+                credentialProvider.setOidcTokenProvider(resolveOidcToken(authnConfig));
                 break;
             case PCA:
                 credentialProvider.setApplicationFederatedCredentialName(authnConfig.getApplicationFederatedCredentialName());
@@ -667,12 +658,25 @@ public class IDaaSCredentialProviderFactory {
     public static synchronized IDaaSMachineTokenExchangeCredentialProvider getIDaaSTokenExchangeCredentialProvider(String scope) {
         ensureInitialized();
 
-        ScopeUtil.validateScope(scope);
-        return TOKEN_EXCHANGE_CREDENTIAL_PROVIDERS.computeIfAbsent(scope, IDaaSCredentialProviderFactory::createTokenExchangeCredentialProvider);
+        ensureProviderLookupIdentity();
+        return cachedExchangeProvider(scope);
+    }
+
+    private static void ensureProviderLookupIdentity() {
+        IDaaSClientConfig current = CONFIG_READ_SNAPSHOT;
+        if (PluginIdentityScope.identityForRead(current) != current) {
+            throw new ConfigException("AmbiguousPluginIdentity", "Plugin cannot acquire a provider from another configuration");
+        }
+    }
+
+    private static IDaaSMachineTokenExchangeCredentialProvider cachedExchangeProvider(String scope) {
+        return TOKEN_EXCHANGE_CREDENTIAL_PROVIDERS.computeIfAbsent(ScopeUtil.canonicalScope(scope),
+                IDaaSCredentialProviderFactory::createTokenExchangeCredentialProvider);
     }
 
     private static IDaaSMachineTokenExchangeCredentialProvider createTokenExchangeCredentialProvider(String scope) {
         IdentityAuthenticationConfiguration authnConfig = IDAAS_CLIENT_CONFIG.getAuthnConfiguration();
+        requireAuthenticationMethod(authnConfig);
         IDaaSMachineTokenExchangeCredentialProvider tokenExchangeProvider = IDaaSMachineTokenExchangeCredentialProvider.builder()
                 .clientId(IDAAS_CLIENT_CONFIG.getClientId())
                 .scope(scope)
@@ -707,54 +711,11 @@ public class IDaaSCredentialProviderFactory {
                 break;
             case PKCS7:
                 tokenExchangeProvider.setApplicationFederatedCredentialName(authnConfig.getApplicationFederatedCredentialName());
-                if (authnConfig.getClientDeployEnvironment() == ClientDeployEnvironmentEnum.ALIBABA_CLOUD_ECS) {
-                    AlibabaCloudEcsAttestedDocumentProvider documentProvider = AlibabaCloudEcsAttestedDocumentProvider.builder()
-                            .idaasInstanceId(IDAAS_CLIENT_CONFIG.getIdaasInstanceId())
-                            .build();
-                    tokenExchangeProvider.setAttestedDocumentProvider(documentProvider);
-                } else if (authnConfig.getClientDeployEnvironment() == ClientDeployEnvironmentEnum.AWS_EC2) {
-                    AwsEc2Pkcs7AttestedDocumentProvider documentProvider = AwsEc2Pkcs7AttestedDocumentProvider.builder()
-                            .build();
-                    tokenExchangeProvider.setAttestedDocumentProvider(documentProvider);
-                }
+                tokenExchangeProvider.setAttestedDocumentProvider(resolveAttestedDocument(authnConfig));
                 break;
             case OIDC:
                 tokenExchangeProvider.setApplicationFederatedCredentialName(authnConfig.getApplicationFederatedCredentialName());
-                if (authnConfig.getClientDeployEnvironment() == ClientDeployEnvironmentEnum.KUBERNETES) {
-                    String oidcTokenFilePath = authnConfig.getOidcTokenFilePath();
-                    if (StringUtil.isEmpty(oidcTokenFilePath) && StringUtil.isNotEmpty(authnConfig.getOidcTokenFilePathEnvVarName())) {
-                        oidcTokenFilePath = System.getenv(authnConfig.getOidcTokenFilePathEnvVarName());
-                    }
-
-                    if (StringUtil.isEmpty(oidcTokenFilePath)) {
-                        oidcTokenFilePath = AuthenticationConstants.KUBERNETES_SERVICE_ACCOUNT_TOKEN_PATH;
-                    }
-                    KubernetesOidcTokenProvider oidcTokenProvider = KubernetesOidcTokenProvider.builder().oidcTokenFilePath(oidcTokenFilePath).build();
-                    tokenExchangeProvider.setOidcTokenProvider(oidcTokenProvider);
-                } else if (authnConfig.getClientDeployEnvironment() == ClientDeployEnvironmentEnum.AWS_EKS) {
-                    String oidcTokenFilePath = resolveCloudOidcTokenFilePath(authnConfig,
-                            AuthenticationConstants.AWS_EKS_OIDC_TOKEN_PATH_ENV,
-                            AuthenticationConstants.AWS_EKS_OIDC_TOKEN_DEFAULT_PATH);
-                    AwsEksOidcTokenProvider oidcTokenProvider = AwsEksOidcTokenProvider.builder().oidcTokenFilePath(oidcTokenFilePath).build();
-                    tokenExchangeProvider.setOidcTokenProvider(oidcTokenProvider);
-                } else if (authnConfig.getClientDeployEnvironment() == ClientDeployEnvironmentEnum.ALIBABA_CLOUD_ACK) {
-                    String oidcTokenFilePath = resolveCloudOidcTokenFilePath(authnConfig,
-                            AuthenticationConstants.ALIBABA_CLOUD_ACK_OIDC_TOKEN_PATH_ENV,
-                            AuthenticationConstants.ALIBABA_CLOUD_ACK_OIDC_TOKEN_DEFAULT_PATH);
-                    AlibabaCloudAckOidcTokenProvider oidcTokenProvider = AlibabaCloudAckOidcTokenProvider.builder().oidcTokenFilePath(oidcTokenFilePath).build();
-                    tokenExchangeProvider.setOidcTokenProvider(oidcTokenProvider);
-                } else if (authnConfig.getClientDeployEnvironment() == ClientDeployEnvironmentEnum.GOOGLE_VM) {
-                    GcpVmOidcTokenProvider oidcTokenProvider = GcpVmOidcTokenProvider.builder()
-                            // audience 取 issuer 的 origin（scheme://host[:port]）
-                            .audience(resolveGcpAudience())
-                            .build();
-                    tokenExchangeProvider.setOidcTokenProvider(oidcTokenProvider);
-                } else if (authnConfig.getClientDeployEnvironment() == ClientDeployEnvironmentEnum.COMPUTER) {
-                    tokenExchangeProvider.setOidcTokenProvider(HUMAN_FEDERATE_CREDENTIAL_OIDC_TOKEN_PROVIDER);
-                } else {
-                    throw new ConfigException(ErrorCode.UNSUPPORTED_CLIENT_DEPLOY_ENVIRONMENT.getCode(), "Unsupported client deploy environment:" +
-                            authnConfig.getClientDeployEnvironment());
-                }
+                tokenExchangeProvider.setOidcTokenProvider(resolveOidcToken(authnConfig));
                 break;
             case PCA:
                 tokenExchangeProvider.setApplicationFederatedCredentialName(authnConfig.getApplicationFederatedCredentialName());
@@ -777,14 +738,74 @@ public class IDaaSCredentialProviderFactory {
         return tokenExchangeProvider;
     }
 
+    private static void requireAuthenticationMethod(IdentityAuthenticationConfiguration auth) {
+        if (auth.getAuthnMethod() == TokenAuthnMethod.NONE) {
+            throw new ConfigException(ErrorCode.UNSUPPORTED_AUTHENTICATION_METHOD.getCode(), "An explicit authentication method is required");
+        }
+    }
+
+    private static com.cloud_idaas.core.provider.Pkcs7AttestedDocumentProvider resolveAttestedDocument(IdentityAuthenticationConfiguration auth) {
+        switch (auth.getClientDeployEnvironment()) {
+            case AWS_EC2:
+                return AwsEc2Pkcs7AttestedDocumentProvider.builder().build();
+            case ALIBABA_CLOUD_ECS:
+                return AlibabaCloudEcsAttestedDocumentProvider.builder().idaasInstanceId(IDAAS_CLIENT_CONFIG.getIdaasInstanceId()).build();
+            default:
+                // Defense in depth after configuration validation. Never substitute ECS metadata.
+                throw new ConfigException(ErrorCode.UNSUPPORTED_CLIENT_DEPLOY_ENVIRONMENT.getCode(),
+                        "Unsupported PKCS7 client deploy environment: " + auth.getClientDeployEnvironment());
+        }
+    }
+
+    private static OidcTokenProvider resolveOidcToken(IdentityAuthenticationConfiguration auth) {
+        switch (auth.getClientDeployEnvironment()) {
+            case KUBERNETES:
+                return KubernetesOidcTokenProvider.builder().oidcTokenFilePath(resolveCloudOidcTokenFilePath(auth, null,
+                        AuthenticationConstants.KUBERNETES_SERVICE_ACCOUNT_TOKEN_PATH)).build();
+            case AWS_EKS:
+                return AwsEksOidcTokenProvider.builder().oidcTokenFilePath(resolveCloudOidcTokenFilePath(auth,
+                        AuthenticationConstants.AWS_EKS_OIDC_TOKEN_PATH_ENV, AuthenticationConstants.AWS_EKS_OIDC_TOKEN_DEFAULT_PATH)).build();
+            case ALIBABA_CLOUD_ACK:
+                return AlibabaCloudAckOidcTokenProvider.builder().oidcTokenFilePath(resolveCloudOidcTokenFilePath(auth,
+                        AuthenticationConstants.ALIBABA_CLOUD_ACK_OIDC_TOKEN_PATH_ENV, AuthenticationConstants.ALIBABA_CLOUD_ACK_OIDC_TOKEN_DEFAULT_PATH)).build();
+            case GOOGLE_VM:
+                return GcpVmOidcTokenProvider.builder().audience(resolveGcpAudience()).build();
+            case COMPUTER:
+                return humanOidcTokenProvider();
+            default:
+                throw new ConfigException(ErrorCode.UNSUPPORTED_CLIENT_DEPLOY_ENVIRONMENT.getCode(),
+                        "Unsupported OIDC deployment environment: " + auth.getClientDeployEnvironment());
+        }
+    }
+
     private static void publishConfigReadSnapshot() {
         IDaaSClientConfig snapshot = new IDaaSClientConfig();
         snapshot.assign(IDAAS_CLIENT_CONFIG);
         CONFIG_READ_SNAPSHOT = snapshot;
     }
 
+    /**
+     * Captures the calling plugin's factory identity and User-Agent components for a worker using static identity getters
+     * or requestPluginCredential. Call inside the callback, before submitting the task.
+     * A bound task that delegates to another worker must bind that task as well.
+     * Workers reading only PluginCredentialRequest can use that immutable request directly.
+     */
+    public static <T> java.util.function.Supplier<T> bindPluginTask(java.util.function.Supplier<T> task) {
+        return PluginIdentityScope.bindTask(task);
+    }
+
+    /** Binds direct plugin calls to the current identity when available; an uninitialized factory uses the legacy SPI. */
+    public static IDaaSTokenResponse requestPluginCredential(String pluginName, String scope) {
+        IDaaSClientConfig identity = PluginIdentityScope.identityForRead(CONFIG_READ_SNAPSHOT);
+        if (identity == null) {
+            return PluginCredentialProviderUtil.getPluginCredentialProvider(pluginName).getIDaaSCredential(scope);
+        }
+        return PluginIdentityScope.invoke(identity, pluginName, scope);
+    }
+
     private static IDaaSClientConfig configReadSnapshot() {
-        IDaaSClientConfig snapshot = CONFIG_READ_SNAPSHOT;
+        IDaaSClientConfig current = CONFIG_READ_SNAPSHOT;
+        IDaaSClientConfig snapshot = current == null ? PluginIdentityScope.boundIdentity() : PluginIdentityScope.identityForRead(current);
         if (snapshot == null) {
             throw new ConfigException(ErrorCode.IDAAS_CREDENTIAL_PROVIDER_FACTORY_NOT_INIT.getCode(),
                     "IDaaS Credential Provider Factory has not been initialized.");
@@ -792,10 +813,85 @@ public class IDaaSCredentialProviderFactory {
         return snapshot;
     }
 
+    /** Captures the endpoint, application and HTTP settings visible to the calling thread without authenticating. */
+    public static RequestContext captureRequestContext() {
+        return new RequestContext(configReadSnapshot(), null);
+    }
+
+    /**
+     * Captures settings and prepares the scope's provider under the same factory generation.
+     * A null scope selects the configured default. Credential I/O starts on
+     * {@link RequestContext#getCredentialProvider()} and runs outside the factory monitor.
+     */
+    public static synchronized RequestContext captureRequestContextWithProvider(String scope) {
+        ensureProviderLookupIdentity();
+        IDaaSClientConfig identity = configReadSnapshot();
+        return new RequestContext(identity, prepareCredentialCreation(scope, scope == null));
+    }
+
+    /** Read-only request binding for companion SDKs. The returned HTTP settings are a defensive copy. */
+    public static final class RequestContext {
+        private final String developerApiEndpoint;
+        private final String openApiEndpoint;
+        private final String idaasInstanceId;
+        private final String clientId;
+        private final HttpConfiguration httpConfiguration;
+        private final StaleValueBehavior staleValueBehavior;
+        private final CredentialCreation creation;
+
+        private RequestContext(IDaaSClientConfig identity, CredentialCreation creation) {
+            this.developerApiEndpoint = identity.getDeveloperApiEndpoint();
+            this.openApiEndpoint = identity.getOpenApiEndpoint();
+            this.idaasInstanceId = identity.getIdaasInstanceId();
+            this.clientId = identity.getClientId();
+            this.httpConfiguration = identity.getHttpConfiguration();
+            this.staleValueBehavior = identity.getStaleValueBehavior();
+            this.creation = creation;
+        }
+
+        public String getDeveloperApiEndpoint() {
+            return developerApiEndpoint;
+        }
+
+        public String getOpenApiEndpoint() {
+            return openApiEndpoint;
+        }
+
+        public String getIdaasInstanceId() {
+            return idaasInstanceId;
+        }
+
+        public String getClientId() {
+            return clientId;
+        }
+
+        public HttpConfiguration getHttpConfiguration() {
+            return httpConfiguration == null ? new HttpConfiguration() : HttpConfiguration.copy(httpConfiguration);
+        }
+
+        public StaleValueBehavior getStaleValueBehavior() {
+            return staleValueBehavior;
+        }
+
+        /** Resolves the prepared provider, or throws if the context was captured without one. */
+        public IDaaSCredentialProvider getCredentialProvider() {
+            if (creation == null) {
+                throw new IllegalStateException("Capture the request context with a provider to resolve credentials");
+            }
+            return creation.get();
+        }
+    }
+
+    /** Returns the active credential refresh policy, including the scoped identity of a plugin callback. */
+    public static com.cloud_idaas.core.cache.StaleValueBehavior getStaleValueBehavior() {
+        return configReadSnapshot().getStaleValueBehavior();
+    }
+
     public static String getDeveloperApiEndpoint() {
         return configReadSnapshot().getDeveloperApiEndpoint();
     }
 
+    /** Returns the optional OpenAPI endpoint, or null if the configured identity omits it. */
     public static String getOpenApiEndpoint() {
         return configReadSnapshot().getOpenApiEndpoint();
     }
@@ -819,11 +915,25 @@ public class IDaaSCredentialProviderFactory {
         return HttpConfiguration.copy(HTTP_CONFIG_SNAPSHOT);
     }
 
+    /** Active committed transport settings for unbound providers. A completed reset leaves them unbound. */
+    public static HttpConfiguration getActiveHttpConfigSnapshot() {
+        return INITIALIZED.get() ? getHttpConfigSnapshot() : null;
+    }
+
+    /** Captures the diagnostics for a newly supplied raw transport in the calling provider's identity. */
+    public static HttpConfiguration captureHttpConfigForProvider() {
+        IDaaSClientConfig identity = PluginIdentityScope.boundIdentity();
+        if (identity == null) return getActiveHttpConfigSnapshot();
+        HttpConfiguration settings = identity.getHttpConfiguration();
+        return settings == null ? new HttpConfiguration() : HttpConfiguration.copy(settings);
+    }
+
     /**
      * Returns active factory settings and requires initialization. Changes to the returned object do not
      * modify the committed transport snapshot; use reset/init to apply another HTTP configuration.
      */
     public static HttpConfiguration getHttpConfig() {
-        return configReadSnapshot().getHttpConfiguration();
+        HttpConfiguration config = configReadSnapshot().getHttpConfiguration();
+        return config == null ? new HttpConfiguration() : HttpConfiguration.copy(config);
     }
 }

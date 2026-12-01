@@ -1,11 +1,16 @@
 package com.cloud_idaas.core.http;
 
 import com.cloud_idaas.core.config.HttpConfiguration;
+import com.cloud_idaas.core.exception.HttpException;
 import com.cloud_idaas.core.domain.constants.ErrorCode;
 import com.cloud_idaas.core.factory.IDaaSCredentialProviderFactory;
 import com.cloud_idaas.core.exception.ConfigException;
 
+import java.util.function.Supplier;
+
 public class HttpClientFactory {
+
+    interface ConfiguredClient extends HttpClient {}
 
     private static volatile HttpConfiguration httpConfiguration;
     private static volatile HttpClient singletonOKHttpClient;
@@ -63,7 +68,7 @@ public class HttpClientFactory {
         final InitializationTransport pending;
         synchronized (LOCK) {
             pending = pluginTransport != null && pluginTransport.owner == Thread.currentThread()
-                    && sameTimeouts(pluginTransport.transport.configuration, configuration)
+                    && sameSettings(pluginTransport.transport.configuration, configuration)
                     ? pluginTransport.transport : new InitializationTransport(HttpConfiguration.copy(configuration));
         }
         INITIALIZATION.set(pending);
@@ -72,8 +77,8 @@ public class HttpClientFactory {
             synchronized (LOCK) {
                 HttpConfiguration committed = IDaaSCredentialProviderFactory.getHttpConfigSnapshot();
                 // A concurrent reader may already have selected a client for the committed config.
-                if (pending.client != null && sameTimeouts(committed, pending.configuration)
-                        && (singletonOKHttpClient == null || !sameTimeouts(committed, httpConfiguration))) {
+                if (pending.client != null && sameSettings(committed, pending.configuration)
+                        && (singletonOKHttpClient == null || !sameSettings(committed, httpConfiguration))) {
                     singletonOKHttpClient = pending.client;
                     httpConfiguration = HttpConfiguration.copy(pending.configuration);
                 }
@@ -92,22 +97,70 @@ public class HttpClientFactory {
         }
     }
 
-    private static boolean sameTimeouts(HttpConfiguration first, HttpConfiguration second) {
-        return first != null && second != null
-                && first.getConnectTimeout() == second.getConnectTimeout()
-                && first.getReadTimeout() == second.getReadTimeout();
+    private static boolean sameSettings(HttpConfiguration first, HttpConfiguration second) {
+        return first != null && first.sameTransportSettings(second);
     }
 
-    private static HttpClient createClient(HttpConfiguration configuration) {
-        return DefaultOKHttpClientImp.builder()
+    /** Creates an independent transport from a defensive copy of the settings. */
+    public static HttpClient createClient(HttpConfiguration settings) {
+        HttpConfiguration configuration = HttpConfiguration.copy(java.util.Objects.requireNonNull(settings, "settings"));
+        HttpClient injected = configuration.getHttpClient();
+        if (injected != null) {
+            return wrapTransport(injected, () -> configuration);
+        }
+        return DefaultOKHttpClientImp.builder().configuration(configuration)
                 .connectTimeout(configuration.getConnectTimeout())
                 .readTimeout(configuration.getReadTimeout()).build();
+    }
+
+    private static HttpClient wrapTransport(HttpClient injected, Supplier<HttpConfiguration> configuration) {
+        return (ConfiguredClient) request -> {
+            HttpRequest effective = request.withHeaders(TransportHeaders.withUserAgent(request, configuration.get()));
+            HttpResponse response;
+            try {
+                response = injected.send(effective);
+            } catch (RuntimeException failure) {
+                throw HttpErrors.fromTransport(failure, request.isRedactErrorBody());
+            }
+            if (response == null) {
+                throw new HttpException("HTTP transport returned no response");
+            }
+            if (!response.isSuccess()) {
+                throw HttpErrors.from(response.getStatusCode(), request.isRedactErrorBody() ? null : response.getBody(),
+                        HttpErrors.requestId(response.getHeaders()));
+            }
+            return response;
+        };
+    }
+
+    /**
+     * An unset transport resolves the current factory client at send time. A caller-owned raw transport
+     * retains the UA settings committed at construction, or at its first send after configuration.
+     * A later factory reset does not change that provider's diagnostic identity.
+     */
+    public static HttpClient forProvider(HttpClient transport) {
+        if (transport == null) return request -> getDefaultHttpClient().send(request);
+        if (transport instanceof ConfiguredClient || (transport.getClass() == DefaultOKHttpClientImp.class
+                && ((DefaultOKHttpClientImp) transport).hasExplicitConfiguration())) return transport;
+        // A borrowed transport keeps its caller's diagnostics; the caller still owns connection settings.
+        HttpConfiguration snapshot = IDaaSCredentialProviderFactory.captureHttpConfigForProvider();
+        if (snapshot != null) return wrapTransport(transport, () -> snapshot);
+        return wrapTransport(transport, new Supplier<HttpConfiguration>() {
+            private final HttpConfiguration defaults = new HttpConfiguration();
+            private HttpConfiguration bound;
+
+            @Override public synchronized HttpConfiguration get() {
+                // This provider was created without an identity. A later caller's plugin must not bind it.
+                if (bound == null) bound = IDaaSCredentialProviderFactory.getActiveHttpConfigSnapshot();
+                return bound == null ? defaults : bound;
+            }
+        });
     }
 
     // Caller holds LOCK; a candidate is never installed in the committed singleton here.
     private static HttpClient initializationClient(InitializationTransport pending) {
         if (pending.client == null) {
-            pending.client = singletonOKHttpClient != null && sameTimeouts(pending.configuration, httpConfiguration)
+            pending.client = singletonOKHttpClient != null && sameSettings(pending.configuration, httpConfiguration)
                     ? singletonOKHttpClient : createClient(pending.configuration);
         }
         return pending.client;
@@ -128,7 +181,7 @@ public class HttpClientFactory {
                 throw new ConfigException(ErrorCode.IDAAS_CREDENTIAL_PROVIDER_FACTORY_NOT_INIT.getCode(),
                         "IDaaS Credential Provider Factory has not been initialized.");
             }
-            if (singletonOKHttpClient == null || !sameTimeouts(current, httpConfiguration)) {
+            if (singletonOKHttpClient == null || !sameSettings(current, httpConfiguration)) {
                 singletonOKHttpClient = createClient(current);
                 httpConfiguration = HttpConfiguration.copy(current);
             }

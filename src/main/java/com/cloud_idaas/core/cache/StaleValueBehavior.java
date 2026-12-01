@@ -11,7 +11,10 @@ public enum StaleValueBehavior {
     STRICT,
 
     /**
-     * Lenient mode: allows returning stale value and retries within a certain time
+     * Legacy fallback for generic values without a known expiration. Known hard expiry is enforced.
      */
-    ALLOW
+    ALLOW,
+
+    /** After a failed blocking refresh, reuse only a credential with a known, future expiry. */
+    LENIENT
 }

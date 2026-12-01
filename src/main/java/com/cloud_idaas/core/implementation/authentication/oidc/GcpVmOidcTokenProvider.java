@@ -23,6 +23,7 @@ import java.io.UnsupportedEncodingException;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
+import java.time.Clock;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -51,7 +52,7 @@ public class GcpVmOidcTokenProvider extends AbstractRefreshedCredentialProvider<
 
     private static final long PREFETCH_TIME_ADVANCE_SECONDS = TimeUnit.MINUTES.toSeconds(20);
 
-    private static final HttpClient HTTP_CLIENT = request -> HttpClientFactory.getDefaultHttpClient().send(request);
+    private final HttpClient httpClient;
 
     private final String metadataIdentityUrlTemplate;
 
@@ -59,6 +60,7 @@ public class GcpVmOidcTokenProvider extends AbstractRefreshedCredentialProvider<
 
     protected GcpVmOidcTokenProvider(GcpVmOidcTokenProviderBuilder builder) {
         super(builder);
+        this.httpClient = HttpClientFactory.forProvider(builder.httpClient);
         this.metadataIdentityUrlTemplate = builder.metadataIdentityUrlTemplate;
         this.audience = builder.audience;
     }
@@ -97,12 +99,19 @@ public class GcpVmOidcTokenProvider extends AbstractRefreshedCredentialProvider<
                 .build();
         final HttpResponse response;
         try {
-            response = HTTP_CLIENT.send(request);
+            response = httpClient.send(request);
         } catch (ClientException | ServerException e) {
-            // Default HTTP errors may contain the metadata body in both message and cause.
-            String code = e instanceof ClientException ? ((ClientException) e).getErrorCode()
-                    : ((ServerException) e).getErrorCode();
-            String status = code != null && code.matches("[345][0-9]{2}") ? " with HTTP status " + code : "";
+            int httpStatus = e instanceof ClientException ? ((ClientException) e).getStatusCode()
+                    : ((ServerException) e).getStatusCode();
+            String status = "";
+            if (httpStatus >= 300 && httpStatus <= 599) {
+                status = " with HTTP status " + httpStatus;
+            } else if (httpStatus == 0) {
+                // Older injected transports report HTTP status only in the error-code string.
+                String legacy = e instanceof ClientException ? ((ClientException) e).getErrorCode()
+                        : ((ServerException) e).getErrorCode();
+                if (legacy != null && legacy.matches("[345][0-9]{2}")) status = " with HTTP status " + legacy;
+            }
             throw new CredentialException("GcpMetadataRequestFailed", "GCP metadata request failed" + status);
         }
         if (!response.isSuccess()) {
@@ -115,7 +124,7 @@ public class GcpVmOidcTokenProvider extends AbstractRefreshedCredentialProvider<
         }
 
         long expirationTime = getExpirationTime(oidcToken);
-        long now = Instant.now().getEpochSecond();
+        long now = clock.instant().getEpochSecond();
         if (expirationTime <= now) {
             throw new CredentialException("ExpiredGcpIdentityToken", "GCP returned an expired identity token");
         }
@@ -157,6 +166,18 @@ public class GcpVmOidcTokenProvider extends AbstractRefreshedCredentialProvider<
         private String metadataIdentityUrlTemplate = GCP_METADATA_IDENTITY_URL_TEMPLATE;
 
         private String audience;
+
+        private HttpClient httpClient;
+
+        public GcpVmOidcTokenProviderBuilder httpClient(HttpClient value) {
+            if (value == null) throw new IllegalArgumentException("httpClient cannot be null");
+            this.httpClient = value;
+            return this;
+        }
+
+        public GcpVmOidcTokenProviderBuilder clock(Clock value) {
+            return withClock(value);
+        }
 
         private GcpVmOidcTokenProviderBuilder() {
         }

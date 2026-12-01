@@ -25,7 +25,7 @@ class HttpClientFactoryTest {
     @BeforeEach
     void setUp() throws Exception {
         IDaaSClientConfig config = createValidTestConfig();
-        IDaaSCredentialProviderFactory.init(config);
+        IDaaSCredentialProviderFactory.configure(config);
         // 重置单例状态
         resetSingleton();
     }

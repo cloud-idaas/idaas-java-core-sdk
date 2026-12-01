@@ -1,5 +1,7 @@
 package com.cloud_idaas.core.cache;
 
+import com.cloud_idaas.core.credential.IDaaSCredential;
+import com.cloud_idaas.core.credential.IDaaSTokenResponse;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.DisplayName;
 
@@ -17,6 +19,16 @@ class RefreshResultTest {
     private static final Instant TEST_PREFETCH_TIME = Instant.now().plusSeconds(200);
 
     @Test
+    void refreshFractionsFitAcrossTheEntireInstantRange() {
+        IDaaSTokenResponse token = new IDaaSTokenResponse();
+        token.setExpiresAt(Instant.MAX.getEpochSecond());
+        RefreshResult<IDaaSTokenResponse> result = RefreshResult.forValidatedAccessToken(token, Instant.MIN);
+        assertTrue(result.getPrefetchTime().isAfter(Instant.MIN));
+        assertTrue(result.getPrefetchTime().isBefore(result.getStaleTime()));
+        assertTrue(result.getStaleTime().isBefore(result.getExpiresAt()));
+    }
+
+    @Test
     void expirationParticipatesInValueEqualityAndDiagnostics() {
         Instant expiry = TEST_STALE_TIME.plusSeconds(60);
         RefreshResult<String> first = RefreshResult.builder(TEST_VALUE).staleTime(TEST_STALE_TIME)
@@ -31,6 +43,26 @@ class RefreshResultTest {
         assertTrue(first.toString().contains("expiresAt=" + expiry));
         assertEquals(new RefreshResult<>(TEST_VALUE, TEST_STALE_TIME, TEST_PREFETCH_TIME),
                 RefreshResult.builder(TEST_VALUE).staleTime(TEST_STALE_TIME).prefetchTime(TEST_PREFETCH_TIME).build());
+    }
+
+    @Test
+    void validatedTokenFactoryRequiresAKnownFutureExpiry() {
+        Instant now = Instant.ofEpochSecond(100);
+        assertThrows(NullPointerException.class, () -> RefreshResult.forValidatedAccessToken(null));
+        IDaaSCredential legacy = org.mockito.Mockito.mock(IDaaSCredential.class, org.mockito.Mockito.CALLS_REAL_METHODS);
+        assertEquals(0, legacy.getExpiresAt());
+        assertThrows(IllegalArgumentException.class, () -> RefreshResult.forValidatedAccessToken(legacy, now));
+
+        IDaaSTokenResponse token = new IDaaSTokenResponse();
+        token.setAccessToken("synthetic-token");
+        for (long expiry : new long[]{-1, 99, 100, Long.MAX_VALUE}) {
+            token.setExpiresAt(expiry);
+            IllegalArgumentException error = assertThrows(IllegalArgumentException.class,
+                    () -> RefreshResult.forValidatedAccessToken(token, now));
+            assertFalse(error.getMessage().contains("synthetic-token"));
+        }
+        token.setExpiresAt(101);
+        assertEquals(Instant.ofEpochSecond(101), RefreshResult.forValidatedAccessToken(token, now).getExpiresAt());
     }
 
     // ==================== 构造函数测试 ====================

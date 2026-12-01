@@ -44,6 +44,8 @@ public interface OAuth2Constants {
 
     String ACCESS_TOKEN_TYPE = "urn:ietf:params:oauth:token-type:access_token";
 
+    String AGI_ACTOR_TOKEN_TYPE = "urn:cloud:idaas:params:oauth:token-type:agi:actor-token";
+
     String AUDIENCE = "audience";
 
 }

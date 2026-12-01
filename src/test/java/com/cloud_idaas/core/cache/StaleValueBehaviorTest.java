@@ -33,11 +33,12 @@ class StaleValueBehaviorTest {
     // ==================== values() 测试 ====================
 
     @Test
-    @DisplayName("values: 应返回两个枚举值")
-    void values_ShouldReturnTwoValues() {
+    @DisplayName("values: 包含 LENIENT 并保留现有枚举值的顺序")
+    void values_ShouldPreserveExistingValuesAndAppendLenient() {
         StaleValueBehavior[] values = StaleValueBehavior.values();
 
-        assertEquals(2, values.length);
+        assertEquals(3, values.length);
+        assertEquals(StaleValueBehavior.LENIENT, values[2]);
     }
 
     @Test

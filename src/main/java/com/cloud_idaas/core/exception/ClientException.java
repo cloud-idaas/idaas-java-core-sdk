@@ -4,6 +4,18 @@ public class ClientException extends RuntimeException {
 
     private static final long serialVersionUID = 695371481479489434L;
 
+    private int statusCode;
+
+    /** HTTP response status, or zero when no response status is available. */
+    public int getStatusCode() {
+        return statusCode;
+    }
+
+    public ClientException(int statusCode, String errorCode, String message, String requestId) {
+        this(errorCode, message, requestId);
+        this.statusCode = statusCode;
+    }
+
     private String errorCode;
     private String errorMessage;
     private String requestId;

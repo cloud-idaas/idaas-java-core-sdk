@@ -35,6 +35,11 @@ public class HttpRequest implements Serializable {
         this.redactErrorBody = builder.redactErrorBody;
     }
 
+    HttpRequest withHeaders(Map<String, List<String>> replacement) {
+        return new Builder().httpMethod(method).url(url).headers(replacement).body(body)
+                .formBody(formBody).contentType(contentType).redactErrorBody(redactErrorBody).build();
+    }
+
     public HttpMethod getMethod() {
         return method;
     }

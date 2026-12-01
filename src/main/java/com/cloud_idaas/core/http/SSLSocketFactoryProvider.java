@@ -1,7 +1,5 @@
 package com.cloud_idaas.core.http;
 
-import com.cloud_idaas.core.exception.HttpException;
-
 import javax.net.ssl.*;
 import java.security.KeyStore;
 import java.security.SecureRandom;
@@ -13,13 +11,13 @@ public class SSLSocketFactoryProvider {
 
     // Get SSLSocketFactory
     public static SSLSocketFactory getSSLSocketFactory(boolean unsafeIgnoreSSLCert) {
+        X509TrustManager compositeX509TrustManager = getX509TrustManager(unsafeIgnoreSSLCert);
         try {
-            X509TrustManager compositeX509TrustManager = getX509TrustManager(unsafeIgnoreSSLCert);
             SSLContext sslContext = SSLContext.getInstance("TLS");
             sslContext.init((KeyManager[])null, new TrustManager[] {compositeX509TrustManager}, new SecureRandom());
             return sslContext.getSocketFactory();
         } catch (Exception e) {
-            throw new HttpException(e.getMessage(), e);
+            throw HttpErrors.classifiedFailure("Unable to initialize TLS socket factory", e);
         }
     }
 
@@ -43,7 +41,7 @@ public class SSLSocketFactoryProvider {
             }
             return compositeX509TrustManager;
         } catch (Exception e) {
-            throw new HttpException(e.getMessage(), e);
+            throw HttpErrors.classifiedFailure("Unable to initialize TLS trust manager", e);
         }
     }
 

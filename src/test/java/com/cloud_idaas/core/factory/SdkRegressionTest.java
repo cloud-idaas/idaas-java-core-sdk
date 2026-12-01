@@ -1,18 +1,28 @@
 package com.cloud_idaas.core.factory;
 
 import com.cloud_idaas.core.config.IDaaSClientConfig;
+import com.cloud_idaas.core.config.HttpConfiguration;
+import com.cloud_idaas.core.config.UserAgentConfig;
+import com.cloud_idaas.core.config.UserAgentContext;
+import com.cloud_idaas.core.cache.RefreshResult;
 import com.cloud_idaas.core.config.IdentityAuthenticationConfiguration;
 import com.cloud_idaas.core.credential.IDaaSTokenResponse;
 import com.cloud_idaas.core.domain.constants.ClientDeployEnvironmentEnum;
 import com.cloud_idaas.core.domain.constants.ConfigPathConstants;
 import com.cloud_idaas.core.exception.ConfigException;
+import com.cloud_idaas.core.provider.PluginCredentialProvider;
+import com.cloud_idaas.core.provider.PluginCredentialRequest;
 import com.cloud_idaas.core.http.HttpClient;
 import com.cloud_idaas.core.http.HttpClientFactory;
+import com.cloud_idaas.core.http.HttpMethod;
+import com.cloud_idaas.core.http.HttpRequest;
 import com.cloud_idaas.core.http.HttpResponse;
 import com.cloud_idaas.core.implementation.IDaaSMachineCredentialProvider;
 import com.cloud_idaas.core.implementation.IDaaSMachineTokenExchangeCredentialProvider;
 import com.cloud_idaas.core.implementation.authentication.oidc.FileOidcTokenProvider;
 import com.cloud_idaas.core.implementation.authentication.oidc.HumanFederatedOidcTokenProvider;
+import com.cloud_idaas.core.implementation.authentication.pkcs7.AlibabaCloudEcsAttestedDocumentProvider;
+import com.cloud_idaas.core.implementation.authentication.pkcs7.AwsEc2Pkcs7AttestedDocumentProvider;
 import com.cloud_idaas.core.util.JSONUtil;
 import com.cloud_idaas.core.util.TokenAuthnMethod;
 import org.junit.jupiter.api.Test;
@@ -23,8 +33,18 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.time.Clock;
 import java.time.Instant;
+import java.time.ZoneOffset;
 import java.util.Base64;
+import java.util.Collections;
+import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -35,6 +55,50 @@ class SdkRegressionTest {
 
     @TempDir
     Path temp;
+
+    @Test void companionRequestContextKeepsSettingsAndProviderFromOneGeneration() throws Exception {
+        runProbe("companion-request-context");
+    }
+
+    @Test void pluginRefreshDuringSuccessfulReplacement() throws Exception {
+        runProbe("identity-success");
+    }
+
+    @Test void pluginRefreshDuringFailedReplacement() throws Exception {
+        runProbe("identity-failure");
+    }
+
+    @Test void pluginRefreshDuringSupersededReplacement() throws Exception {
+        runProbe("identity-reset");
+    }
+
+    @Test void lazyHumanConfigurationSuppliesBothOidcProviders() throws Exception {
+        runProbe("lazy-human");
+    }
+
+    @Test void legacyPluginExpiryAndDirectHelperIdentity() throws Exception {
+        runProbe("legacy-plugin-lifecycle");
+    }
+
+    @Test void deferredPluginTaskRetainsIdentityAfterReset() throws Exception {
+        runProbe("deferred-plugin-task");
+    }
+
+    @Test void onlyLivePluginCallbacksGuardUnboundCrossGenerationReads() throws Exception {
+        runProbe("bound-task-overlap");
+    }
+
+    @Test void rawPluginTransportCapturesColdAndRetiredIdentityDiagnostics() throws Exception {
+        runProbe("raw-plugin-http");
+    }
+
+    @Test void absentPluginHttpSettingsRemainDefaultAcrossGenerations() throws Exception {
+        runProbe("raw-plugin-default");
+    }
+
+    @Test void objectInitWarmsAndRetriesEquivalentScopes() throws Exception {
+        runProbe("object-readiness");
+    }
 
     @Test void filePluginCanDelegateDifferentScopeToExistingWorker() throws Exception {
         runProbe("plugin-worker-provider");
@@ -101,13 +165,17 @@ class SdkRegressionTest {
         runProbe("human-expiring");
     }
 
+    @Test void persistedHumanTokensAndRefreshSchedulingUseTheProviderClock() throws Exception {
+        runProbe("human-clock");
+    }
+
     @Test
     void privateKeyJvmPropertyWorksForBothProvidersAndAuthenticationMethods() throws Exception {
         runProbe("private-key");
     }
 
     @Test
-    void cloudDefaultPathsAndLegacyKubernetesFallbackArePreserved() throws Exception {
+    void cloudDefaultPathsAreUsedWhenNoSourceIsSelected() throws Exception {
         runProbe("defaults");
     }
 
@@ -248,6 +316,38 @@ class SdkRegressionTest {
     public static class Probe {
         public static void main(String[] args) throws Exception {
             Path dir = Paths.get(args[1]);
+            if (args[0].equals("companion-request-context")) {
+                checkCompanionRequestContext();
+                return;
+            }
+            if (args[0].startsWith("identity-")) {
+                checkPluginIdentity(args[0]);
+                return;
+            }
+            if (args[0].equals("lazy-human")) {
+                checkLazyHuman(dir);
+                return;
+            }
+            if (args[0].equals("legacy-plugin-lifecycle")) {
+                checkLegacyPluginLifecycle();
+                return;
+            }
+            if (args[0].equals("deferred-plugin-task")) {
+                checkDeferredPluginTask();
+                return;
+            }
+            if (args[0].equals("bound-task-overlap")) {
+                checkBoundTaskOverlap();
+                return;
+            }
+            if (args[0].equals("raw-plugin-http") || args[0].equals("raw-plugin-default")) {
+                checkRawPluginHttp(args[0].equals("raw-plugin-default"));
+                return;
+            }
+            if (args[0].equals("object-readiness")) {
+                checkObjectReadiness();
+                return;
+            }
             if (args[0].equals("first-failed-warmup")) {
                 checkFirstFailedWarmup(dir);
                 return;
@@ -260,7 +360,7 @@ class SdkRegressionTest {
                 checkSupersededPlugin(dir);
                 return;
             }
-            IDaaSCredentialProviderFactory.init(config());
+            IDaaSCredentialProviderFactory.configure(config());
             if (args[0].equals("plugin-worker-provider")) {
                 checkPluginWorkerProvider(dir);
             } else if (args[0].equals("plugin-old-transport")) {
@@ -331,6 +431,8 @@ class SdkRegressionTest {
                 checkConcurrentInitialization(dir);
             } else if (args[0].equals("human-empty")) {
                 checkEmptyHumanRefresh(dir);
+            } else if (args[0].equals("human-clock")) {
+                checkHumanClock(dir);
             } else {
                 checkHumanCache(dir, args[0].equals("human-expiring"));
             }
@@ -441,7 +543,7 @@ class SdkRegressionTest {
             IDaaSClientConfig old = config();
             old.getAuthnConfiguration().setAuthnMethod(TokenAuthnMethod.CLIENT_SECRET_POST);
             old.getAuthnConfiguration().setClientSecretEnvVarName("SDK_TEST_SECRET");
-            IDaaSCredentialProviderFactory.init(old);
+            IDaaSCredentialProviderFactory.configure(old);
             AtomicInteger requests = new AtomicInteger();
             installHttpClient(request -> {
                 requests.incrementAndGet();
@@ -479,7 +581,7 @@ class SdkRegressionTest {
                 java.util.concurrent.CountDownLatch waiting = new java.util.concurrent.CountDownLatch(1);
                 installPlugin(scope -> {
                     // Same-thread reentrant init keeps the existing ignored-init behavior.
-                    IDaaSCredentialProviderFactory.init(config());
+                    IDaaSCredentialProviderFactory.configure(config());
                     IDaaSCredentialProviderFactory.init(dir.resolve("does-not-exist.json").toString());
                     entered.countDown(); await(release);
                     if (fail) throw new AssertionError("synthetic plugin failure");
@@ -495,7 +597,7 @@ class SdkRegressionTest {
                         try {
                             waiting.countDown();
                             IDaaSClientConfig retry = config(); retry.setClientId("retry-client");
-                            IDaaSCredentialProviderFactory.init(retry);
+                            IDaaSCredentialProviderFactory.configure(retry);
                             assertTrue(Thread.currentThread().isInterrupted());
                         } finally { Thread.interrupted(); }
                     });
@@ -624,7 +726,7 @@ class SdkRegressionTest {
                 return token("shared", null, 3600);
             });
             IDaaSCredentialProviderFactory.reset();
-            IDaaSCredentialProviderFactory.init(pluginConfig());
+            IDaaSCredentialProviderFactory.configure(pluginConfig());
             field.set(null, providers);
             java.util.concurrent.ExecutorService first = java.util.concurrent.Executors.newSingleThreadExecutor();
             java.util.concurrent.ExecutorService late = java.util.concurrent.Executors.newSingleThreadExecutor(job -> new Thread(job, "late-reader"));
@@ -642,15 +744,19 @@ class SdkRegressionTest {
         }
 
         private static void installPlugin(java.util.function.Function<String, IDaaSTokenResponse> callback) throws Exception {
+            registerPlugin(new PluginCredentialProvider() {
+                public String getName() { return "reentry-probe"; }
+                public IDaaSTokenResponse getIDaaSCredential(String scope) { return callback.apply(scope); }
+            });
+        }
+
+        private static void registerPlugin(PluginCredentialProvider plugin) throws Exception {
             Field field = com.cloud_idaas.core.util.PluginCredentialProviderUtil.class.getDeclaredField("PLUGIN_CREDENTIAL_PROVIDER_MAP");
             field.setAccessible(true);
             @SuppressWarnings("unchecked")
             java.util.Map<String, com.cloud_idaas.core.provider.PluginCredentialProvider> plugins =
                     (java.util.Map<String, com.cloud_idaas.core.provider.PluginCredentialProvider>) field.get(null);
-            plugins.put("reentry-probe", new com.cloud_idaas.core.provider.PluginCredentialProvider() {
-                public String getName() { return "reentry-probe"; }
-                public IDaaSTokenResponse getIDaaSCredential(String scope) { return callback.apply(scope); }
-            });
+            plugins.put(plugin.getName(), plugin);
         }
 
         private static IDaaSClientConfig pluginConfig() {
@@ -659,6 +765,308 @@ class SdkRegressionTest {
             config.setScope("outer|read");
             config.getAuthnConfiguration().setAuthnMethod(TokenAuthnMethod.PLUGIN);
             config.getAuthnConfiguration().setPluginName("reentry-probe");
+            return config;
+        }
+
+        private static void checkLegacyPluginLifecycle() throws Exception {
+            java.util.concurrent.CountDownLatch reading = new java.util.concurrent.CountDownLatch(1);
+            java.util.concurrent.CountDownLatch resume = new java.util.concurrent.CountDownLatch(1);
+            java.util.concurrent.ExecutorService worker = java.util.concurrent.Executors.newSingleThreadExecutor();
+            IDaaSCredentialProviderFactory.reset();
+            installPlugin(scope -> {
+                assertEquals("a", IDaaSCredentialProviderFactory.getClientId());
+                reading.countDown();
+                await(resume);
+                assertEquals("https://a.invalid", IDaaSCredentialProviderFactory.getOpenApiEndpoint());
+                return token("legacy", null, 3600);
+            });
+            IDaaSCredentialProviderFactory.configure(identityConfig("a"));
+            try {
+                java.util.concurrent.Future<?> direct = worker.submit(() ->
+                        com.cloud_idaas.core.http.OAuth2TokenUtil.getTokenWithPlugin("reentry-probe", "a|read"));
+                await(reading);
+                IDaaSCredentialProviderFactory.reset();
+                IDaaSCredentialProviderFactory.configure(identityConfig("b"));
+                resume.countDown();
+                direct.get(5, TimeUnit.SECONDS);
+            } finally {
+                resume.countDown();
+                worker.shutdownNow();
+            }
+
+            IDaaSCredentialProviderFactory.reset();
+            AtomicInteger calls = new AtomicInteger();
+            long deadline = java.time.Instant.now().getEpochSecond() + 3600;
+            installPlugin(scope -> {
+                IDaaSTokenResponse response = new IDaaSTokenResponse();
+                response.setAccessToken("legacy-" + calls.incrementAndGet());
+                response.setExpiresAt(deadline);
+                return response;
+            });
+            // Standalone calls must also work before any factory initialization.
+            assertEquals("legacy-1",com.cloud_idaas.core.http.OAuth2TokenUtil
+                    .getTokenWithPlugin("reentry-probe", "a|read").getAccessToken());
+            IDaaSCredentialProviderFactory.init(pluginConfig());
+            IDaaSMachineCredentialProvider provider = (IDaaSMachineCredentialProvider)
+                    IDaaSCredentialProviderFactory.getIDaaSCredentialProvider();
+            com.cloud_idaas.core.credential.IDaaSCredential warm = provider.getCredential();
+            assertEquals("legacy-2", warm.getAccessToken());
+            assertEquals(0, warm.getExpiresIn());
+            assertEquals(deadline, warm.getExpiresAt());
+            assertEquals("Bearer", warm.getTokenType());
+            assertEquals("legacy-3", provider.refreshCredential().getValue().getAccessToken());
+            assertEquals(3,calls.get());
+        }
+
+        private static void checkRawPluginHttp(boolean omitSettings) throws Exception {
+            HttpClient echoUa = request -> new HttpResponse(200, request.getHeaders().get("User-Agent").get(0));
+            HttpRequest request = new HttpRequest.Builder().url("https://example.invalid/probe").httpMethod(HttpMethod.GET).build();
+            String defaultUa = UserAgentConfig.compose(new HttpConfiguration(), null, Collections.emptyList());
+            String firstUa = omitSettings ? defaultUa : "first/1";
+            HttpClient unbound = HttpClientFactory.forProvider(echoUa);
+            AtomicReference<HttpClient> fromCallback = new AtomicReference<>();
+            AtomicReference<Supplier<HttpClient>> fromWorker = new AtomicReference<>();
+            installPlugin(scope -> {
+                assertNull(IDaaSCredentialProviderFactory.getHttpConfigSnapshot());
+                fromCallback.set(HttpClientFactory.forProvider(echoUa));
+                assertEquals(firstUa, fromCallback.get().send(request).getBody());
+                // This separately owned provider predates initialization and cannot adopt the uncommitted callback identity.
+                assertEquals(defaultUa, unbound.send(request).getBody());
+                fromWorker.set(IDaaSCredentialProviderFactory.bindPluginTask(() -> HttpClientFactory.forProvider(echoUa)));
+                return token("ready", null, 3600);
+            });
+            IDaaSClientConfig first = identityConfig("first");
+            if (omitSettings) first.setHttpConfiguration(null);
+            else first.getHttpConfiguration().setUserAgentOverride(firstUa);
+            IDaaSCredentialProviderFactory.init(first);
+            IDaaSCredentialProviderFactory.reset();
+            IDaaSClientConfig second = identityConfig("second");
+            second.getHttpConfiguration().setUserAgentOverride("second/1");
+            IDaaSCredentialProviderFactory.configure(second);
+            ExecutorService worker = Executors.newSingleThreadExecutor();
+            try {
+                HttpClient fromOldTask = worker.submit(fromWorker.get()::get).get(5, TimeUnit.SECONDS);
+                assertEquals(firstUa, fromOldTask.send(request).getBody());
+                assertEquals(firstUa, fromCallback.get().send(request).getBody());
+                assertEquals("second/1", unbound.send(request).getBody());
+                assertEquals("second/1", worker.submit(() -> HttpClientFactory.forProvider(echoUa).send(request).getBody())
+                        .get(5, TimeUnit.SECONDS));
+            } finally {
+                worker.shutdownNow();
+            }
+        }
+
+        private static void checkBoundTaskOverlap() throws Exception {
+            CountDownLatch boundStarted = new CountDownLatch(1);
+            CountDownLatch invokeNested = new CountDownLatch(1);
+            CountDownLatch nestedStarted = new CountDownLatch(1);
+            CountDownLatch finishNested = new CountDownLatch(1);
+            AtomicReference<Supplier<String>> captured = new AtomicReference<>();
+            installPlugin(scope -> {
+                if ("first|read".equals(scope)) {
+                    captured.set(IDaaSCredentialProviderFactory.bindPluginTask(() -> {
+                        boundStarted.countDown();
+                        await(invokeNested);
+                        assertEquals("first", IDaaSCredentialProviderFactory.getClientId());
+                        return IDaaSCredentialProviderFactory.requestPluginCredential("reentry-probe", "nested|read").getAccessToken();
+                    }));
+                } else if ("nested|read".equals(scope)) {
+                    nestedStarted.countDown();
+                    await(finishNested);
+                }
+                return token(IDaaSCredentialProviderFactory.getClientId(), null, 3600);
+            });
+            IDaaSCredentialProviderFactory.init(identityConfig("first"));
+            IDaaSCredentialProviderFactory.reset();
+            ExecutorService worker = Executors.newSingleThreadExecutor();
+            try {
+                Future<String> oldTask = worker.submit(captured.get()::get);
+                await(boundStarted);
+                ConfigException uninitialized = assertThrows(ConfigException.class, IDaaSCredentialProviderFactory::getClientId);
+                assertEquals(com.cloud_idaas.core.domain.constants.ErrorCode.IDAAS_CREDENTIAL_PROVIDER_FACTORY_NOT_INIT.getCode(),
+                        uninitialized.getErrorCode());
+                IDaaSCredentialProviderFactory.configure(identityConfig("second"));
+                assertEquals("second", IDaaSCredentialProviderFactory.getClientId());
+                assertNotNull(IDaaSCredentialProviderFactory.getHttpConfig());
+                assertEquals("second", IDaaSCredentialProviderFactory.getIDaaSCredentialProvider().getBearerToken());
+                invokeNested.countDown();
+                await(nestedStarted);
+                ConfigException ambiguous = assertThrows(ConfigException.class, IDaaSCredentialProviderFactory::getClientId);
+                assertEquals("AmbiguousPluginIdentity", ambiguous.getErrorCode());
+                IDaaSCredentialProviderFactory.reset();
+                ConfigException reset = assertThrows(ConfigException.class, IDaaSCredentialProviderFactory::getClientId);
+                assertEquals("IDaaSCredentialProviderFactoryNotInit", reset.getErrorCode());
+                ConfigException legacy = assertThrows(ConfigException.class, () ->
+                        IDaaSCredentialProviderFactory.requestPluginCredential("reentry-probe", "unexpected|read"));
+                assertEquals("AmbiguousPluginIdentity", legacy.getErrorCode());
+                IDaaSCredentialProviderFactory.configure(identityConfig("second"));
+                finishNested.countDown();
+                assertEquals("first", oldTask.get(5, TimeUnit.SECONDS));
+                assertEquals("second", IDaaSCredentialProviderFactory.getClientId());
+            } finally {
+                invokeNested.countDown();
+                finishNested.countDown();
+                worker.shutdownNow();
+            }
+        }
+
+        private static void checkDeferredPluginTask() throws Exception {
+            AtomicReference<Supplier<String>> captured = new AtomicReference<>();
+            AtomicReference<Supplier<String>> failing = new AtomicReference<>();
+            List<String> callerSources = Collections.singletonList("caller/1");
+            List<String> workerSources = Collections.singletonList("worker/1");
+            registerPlugin(new PluginCredentialProvider() {
+                public String getName() { return "reentry-probe"; }
+                public IDaaSTokenResponse getIDaaSCredential(String scope) { throw new AssertionError("Missing request context"); }
+                public IDaaSTokenResponse getCredentialForRequest(PluginCredentialRequest request) {
+                    assertEquals(callerSources, request.getUserAgentComponents());
+                    assertEquals("first", request.getClientId());
+                    if ("first|read".equals(request.getScope())) {
+                        captured.set(IDaaSCredentialProviderFactory.bindPluginTask(() ->
+                                IDaaSCredentialProviderFactory.requestPluginCredential(getName(), "nested|read").getAccessToken()));
+                        failing.set(IDaaSCredentialProviderFactory.bindPluginTask(() -> {
+                            assertEquals("first", IDaaSCredentialProviderFactory.getClientId());
+                            assertEquals(callerSources, UserAgentContext.currentComponents());
+                            throw new IllegalStateException("failed bound task");
+                        }));
+                    } else {
+                        HttpClient client = HttpClientFactory.forProvider(outbound -> {
+                            String ua = outbound.getHeaders().get("User-Agent").get(0);
+                            assertTrue(ua.contains(" caller/1"), ua);
+                            assertFalse(ua.contains("worker/1"), ua);
+                            return new HttpResponse(200, "");
+                        });
+                        client.send(new HttpRequest.Builder().url("https://example.invalid/probe").httpMethod(HttpMethod.GET).build());
+                    }
+                    return token(request.getClientId(), null, 3600);
+                }
+            });
+            UserAgentContext.withComponents(callerSources, () -> {
+                IDaaSCredentialProviderFactory.init(identityConfig("first"));
+                return null;
+            });
+            IDaaSCredentialProviderFactory.reset();
+            IDaaSCredentialProviderFactory.configure(identityConfig("second"));
+            java.util.concurrent.ExecutorService worker = java.util.concurrent.Executors.newSingleThreadExecutor();
+            try {
+                worker.submit(() -> UserAgentContext.withComponents(workerSources, () -> {
+                    assertEquals("first", captured.get().get());
+                    assertEquals(workerSources, UserAgentContext.currentComponents());
+                    assertThrows(IllegalStateException.class, failing.get()::get);
+                    assertEquals(workerSources, UserAgentContext.currentComponents());
+                    assertEquals("second", IDaaSCredentialProviderFactory.getClientId());
+                    return null;
+                })).get(5, TimeUnit.SECONDS);
+                assertTrue(worker.submit(UserAgentContext::currentComponents).get(5, TimeUnit.SECONDS).isEmpty());
+                assertEquals("second", worker.submit(IDaaSCredentialProviderFactory::getClientId).get(5, TimeUnit.SECONDS));
+                assertThrows(ConfigException.class, () -> IDaaSCredentialProviderFactory.bindPluginTask(() -> "late"));
+            } finally {
+                worker.shutdownNow();
+            }
+        }
+
+        private static void checkObjectReadiness() throws Exception {
+            IDaaSClientConfig config = pluginConfig();
+            config.setOpenApiEndpoint(null);
+            config.setScope("r|write r|read");
+            AtomicInteger calls = new AtomicInteger();
+            installPlugin(scope -> {
+                assertEquals("r|read r|write", scope);
+                if (calls.incrementAndGet() == 1) throw new IllegalStateException("first failure");
+                return token("ready", null, 3600);
+            });
+            assertThrows(RuntimeException.class, () -> IDaaSCredentialProviderFactory.init(config));
+            assertThrows(ConfigException.class, IDaaSCredentialProviderFactory::getClientId);
+            IDaaSCredentialProviderFactory.init(config);
+            assertEquals(2, calls.get());
+            assertSame(IDaaSCredentialProviderFactory.getIDaaSCredentialProvider(),
+                    IDaaSCredentialProviderFactory.getIDaaSCredentialProvider("r|read\t r|write r|read"));
+            assertEquals(2, calls.get());
+
+            installPlugin(scope -> new IDaaSTokenResponse());
+            assertThrows(com.cloud_idaas.core.exception.CredentialException.class,
+                    () -> com.cloud_idaas.core.http.OAuth2TokenUtil.getTokenWithPlugin("reentry-probe", "r|read"));
+            registerPlugin(new PluginCredentialProvider() {
+                public String getName() { return "reentry-probe"; }
+                public IDaaSTokenResponse getIDaaSCredential(String scope) { throw new AssertionError("Legacy path"); }
+                public IDaaSTokenResponse getCredentialForRequest(PluginCredentialRequest request) {
+                    return java.util.concurrent.CompletableFuture.supplyAsync(() -> {
+                        assertEquals("first", request.getClientId());
+                        assertEquals("instance-first", request.getIdaasInstanceId());
+                        assertEquals("https://first.invalid", request.getOpenApiEndpoint());
+                        assertEquals("first|read", request.getScope());
+                        assertEquals("first-plugin", request.getHttpConfiguration().getUserAgentApplicationName());
+                        return token("first", null, 3600);
+                    }).join();
+                }
+            });
+            IDaaSCredentialProviderFactory.reset();
+            IDaaSClientConfig firstConfig = identityConfig("first");
+            firstConfig.getHttpConfiguration().setUserAgentApplicationName("first-plugin");
+            IDaaSCredentialProviderFactory.init(firstConfig);
+            IDaaSCredentialProviderFactory.getHttpConfig().setUserAgentApplicationName("caller-copy");
+            assertEquals("first-plugin", IDaaSCredentialProviderFactory.getHttpConfig().getUserAgentApplicationName());
+            IDaaSMachineCredentialProvider first = (IDaaSMachineCredentialProvider)
+                    IDaaSCredentialProviderFactory.getIDaaSCredentialProvider();
+            IDaaSCredentialProviderFactory.reset();
+            IDaaSCredentialProviderFactory.configure(identityConfig("second"));
+            assertEquals("first", first.refreshCredential().getValue().getAccessToken());
+        }
+
+        private static void checkPluginIdentity(String scenario) throws Exception {
+            java.util.concurrent.CountDownLatch entered = new java.util.concurrent.CountDownLatch(1);
+            java.util.concurrent.CountDownLatch finish = new java.util.concurrent.CountDownLatch(1);
+            java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newSingleThreadExecutor();
+            java.util.concurrent.atomic.AtomicBoolean replacing = new java.util.concurrent.atomic.AtomicBoolean();
+            installPlugin(scope -> {
+                String name = scope.substring(0, scope.indexOf('|'));
+                if (name.equals("b")) {
+                    entered.countDown();
+                    await(finish);
+                    if (scenario.equals("identity-failure")) throw new IllegalStateException("warmup failed");
+                }
+                if (name.equals("a") && replacing.get()) {
+                    assertThrows(ConfigException.class, () -> IDaaSCredentialProviderFactory.getIDaaSCredentialProvider("inner|read"));
+                    assertThrows(ConfigException.class, IDaaSCredentialProviderFactory::getIDaaSTokenExchangeCredentialProvider);
+                    java.util.concurrent.CompletableFuture.runAsync(() ->
+                            assertThrows(ConfigException.class, IDaaSCredentialProviderFactory::getClientId)).join();
+                }
+                assertEquals(name, IDaaSCredentialProviderFactory.getClientId());
+                assertEquals("instance-" + name, IDaaSCredentialProviderFactory.getIDaasInstanceId());
+                assertEquals("https://" + name + ".invalid", IDaaSCredentialProviderFactory.getOpenApiEndpoint());
+                return token(name, null, 3600);
+            });
+            try {
+                IDaaSCredentialProviderFactory.init(identityConfig("a"));
+                IDaaSMachineCredentialProvider old = (IDaaSMachineCredentialProvider)
+                        IDaaSCredentialProviderFactory.getIDaaSCredentialProvider();
+                IDaaSCredentialProviderFactory.reset();
+                java.util.concurrent.Future<?> replacement = pool.submit(() -> IDaaSCredentialProviderFactory.init(identityConfig("b")));
+                await(entered);
+                replacing.set(true);
+                assertEquals("a", old.refreshCredential().getValue().getAccessToken());
+                if (scenario.equals("identity-reset")) IDaaSCredentialProviderFactory.reset();
+                finish.countDown();
+                if (scenario.equals("identity-success")) {
+                    replacement.get(5, TimeUnit.SECONDS);
+                    assertEquals("b", IDaaSCredentialProviderFactory.getIDaaSCredentialProvider().getBearerToken());
+                } else {
+                    assertThrows(java.util.concurrent.ExecutionException.class, () -> replacement.get(5, TimeUnit.SECONDS));
+                    assertThrows(ConfigException.class, IDaaSCredentialProviderFactory::getClientId);
+                }
+                assertEquals("a", old.refreshCredential().getValue().getAccessToken());
+            } finally {
+                finish.countDown();
+                pool.shutdownNow();
+            }
+        }
+
+        private static IDaaSClientConfig identityConfig(String name) {
+            IDaaSClientConfig config = pluginConfig();
+            config.setClientId(name);
+            config.setIdaasInstanceId("instance-" + name);
+            config.setScope(name + "|read");
+            config.setOpenApiEndpoint("https://" + name + ".invalid");
             return config;
         }
 
@@ -680,7 +1088,7 @@ class SdkRegressionTest {
                     });
                     Path file = dir.resolve("plugin.json");
                     Files.write(file, JSONUtil.toJSONBytes(configuration));
-                    if (!mode.equals("file")) IDaaSCredentialProviderFactory.init(configuration);
+                    if (!mode.equals("file")) IDaaSCredentialProviderFactory.configure(configuration);
                     java.util.concurrent.Future<?> request = pool.submit(() -> {
                         if (mode.equals("file")) IDaaSCredentialProviderFactory.init(file.toString());
                         else IDaaSCredentialProviderFactory.getIDaaSCredentialProvider("outer|read");
@@ -700,7 +1108,7 @@ class SdkRegressionTest {
                     }).get(2, TimeUnit.SECONDS));
                 }
                 IDaaSCredentialProviderFactory.reset();
-                IDaaSCredentialProviderFactory.init(pluginConfig());
+                IDaaSCredentialProviderFactory.configure(pluginConfig());
                 AtomicInteger calls = new AtomicInteger();
                 installPlugin(scope -> {
                     calls.incrementAndGet();
@@ -720,7 +1128,7 @@ class SdkRegressionTest {
             IDaaSClientConfig next = config();
             next.getAuthnConfiguration().setAuthnMethod(TokenAuthnMethod.CLIENT_SECRET_POST);
             next.getAuthnConfiguration().setClientSecretEnvVarName("SDK_TEST_SECRET");
-            IDaaSCredentialProviderFactory.init(next);
+            IDaaSCredentialProviderFactory.configure(next);
             AtomicInteger requests = new AtomicInteger();
             installHttpClient(request -> {
                 requests.incrementAndGet();
@@ -757,7 +1165,7 @@ class SdkRegressionTest {
             IDaaSCredentialProviderFactory.reset();
             exposed.setConnectTimeout(60000);
             assertEquals(5000, IDaaSCredentialProviderFactory.getHttpConfigSnapshot().getConnectTimeout());
-            IDaaSCredentialProviderFactory.init(config());
+            IDaaSCredentialProviderFactory.configure(config());
             installHttpClient(request -> new HttpResponse(200, JSONUtil.toJSONString(token("file-init", null, 3600))));
             IDaaSCredentialProviderFactory.reset();
             IDaaSClientConfig fileConfig = config();
@@ -821,12 +1229,15 @@ class SdkRegressionTest {
             assertEquals(code, ((ConfigException) failure.getCause()).getErrorCode());
             assertTrue(failure.getMessage().contains(field));
             assertThrows(ConfigException.class, IDaaSCredentialProviderFactory::getClientId);
-            IDaaSCredentialProviderFactory.init(config());
+            IDaaSCredentialProviderFactory.configure(config());
             assertEquals("sdk-regression-client", IDaaSCredentialProviderFactory.getClientId());
             return failure;
         }
 
         private static void checkAuthenticationEnumDiagnostics(Path dir) throws Exception {
+            ConfigException badPolicy = expectFileDiagnostic(dir, "{\"staleValueBehavior\":\"strict\"}",
+                    "InvalidStaleValueBehavior", "staleValueBehavior");
+            assertTrue(badPolicy.getMessage().contains("STRICT"));
             for (String field : new String[]{"authnMethod", "identityType"}) {
                 String expected = field.equals("authnMethod") ? "CLIENT_SECRET_POST" : "HUMAN";
                 String code = field.equals("authnMethod") ? "UnsupportedAuthenticationMethod" : "InvalidAuthenticationIdentity";
@@ -853,11 +1264,11 @@ class SdkRegressionTest {
                 IDaaSClientConfig invalid = config();
                 if (identity) invalid.getAuthnConfiguration().setIdentityType(null);
                 else invalid.getAuthnConfiguration().setAuthnMethod(null);
-                ConfigException failure = assertThrows(ConfigException.class, () -> IDaaSCredentialProviderFactory.init(invalid));
+                ConfigException failure = assertThrows(ConfigException.class, () -> IDaaSCredentialProviderFactory.configure(invalid));
                 assertEquals(identity ? "InvalidAuthenticationIdentity" : "UnsupportedAuthenticationMethod", failure.getErrorCode());
                 assertTrue(failure.getMessage().contains(identity ? "identityType" : "authnMethod"));
                 assertThrows(ConfigException.class, IDaaSCredentialProviderFactory::getClientId);
-                IDaaSCredentialProviderFactory.init(config());
+                IDaaSCredentialProviderFactory.configure(config());
                 assertEquals("sdk-regression-client", IDaaSCredentialProviderFactory.getClientId());
             }
             IdentityAuthenticationConfiguration defaults = JSONUtil.parseObject("{}", IdentityAuthenticationConfiguration.class);
@@ -866,7 +1277,7 @@ class SdkRegressionTest {
             IDaaSCredentialProviderFactory.reset();
             IDaaSClientConfig omitted = config();
             omitted.setAuthnConfiguration(defaults);
-            assertDoesNotThrow(() -> IDaaSCredentialProviderFactory.init(omitted));
+            assertDoesNotThrow(() -> IDaaSCredentialProviderFactory.configure(omitted));
         }
 
         private static void checkEnvironmentEnumDiagnostics(Path dir) throws Exception {
@@ -880,7 +1291,7 @@ class SdkRegressionTest {
                     }
                 }
                 expectFileDiagnostic(dir, enumConfig("clientDeployEnvironment", "\"unknown-environment\"", method),
-                        "ClientDeployEnvironmentNotFound", "init failed");
+                        "UnsupportedClientDeployEnvironment", "clientDeployEnvironment");
             }
             installHttpClient(request -> new HttpResponse(200, JSONUtil.toJSONString(token("valid", null, 3600))));
             for (String value : new String[]{"aws_ec2", "unknown-environment", " AWS_EKS "}) {
@@ -911,7 +1322,7 @@ class SdkRegressionTest {
                     assertTrue(failure.getCause() instanceof ConfigException);
                     assertEquals("RemovedClientDeployEnvironment", ((ConfigException) failure.getCause()).getErrorCode());
                     assertThrows(ConfigException.class, IDaaSCredentialProviderFactory::getClientId);
-                    IDaaSCredentialProviderFactory.init(config());
+                    IDaaSCredentialProviderFactory.configure(config());
                     assertEquals("sdk-regression-client", IDaaSCredentialProviderFactory.getClientId());
                 }
             }
@@ -929,7 +1340,7 @@ class SdkRegressionTest {
                 assertTrue(failure.getCause() instanceof ConfigException);
                 assertEquals("InvalidConfigContent", ((ConfigException) failure.getCause()).getErrorCode());
                 assertThrows(ConfigException.class, IDaaSCredentialProviderFactory::getClientId);
-                IDaaSCredentialProviderFactory.init(config());
+                IDaaSCredentialProviderFactory.configure(config());
                 assertEquals("sdk-regression-client", IDaaSCredentialProviderFactory.getClientId());
             }
         }
@@ -976,7 +1387,7 @@ class SdkRegressionTest {
                     IDaaSCredentialProviderFactory.reset();
                     IDaaSClientConfig next = config();
                     next.setHttpConfiguration(pending);
-                    IDaaSCredentialProviderFactory.init(next);
+                    IDaaSCredentialProviderFactory.configure(next);
                 });
                 assertSame(staged.get(), HttpClientFactory.getDefaultHttpClient());
             } finally {
@@ -989,7 +1400,7 @@ class SdkRegressionTest {
             IDaaSClientConfig configuration = config();
             configuration.getAuthnConfiguration().setAuthnMethod(TokenAuthnMethod.CLIENT_SECRET_POST);
             configuration.getAuthnConfiguration().setClientSecretEnvVarName("SDK_TEST_SECRET");
-            IDaaSCredentialProviderFactory.init(configuration);
+            IDaaSCredentialProviderFactory.configure(configuration);
             IDaaSMachineTokenExchangeCredentialProvider old =
                     IDaaSCredentialProviderFactory.getIDaaSTokenExchangeCredentialProvider();
             Field singleton = HttpClientFactory.class.getDeclaredField("singletonOKHttpClient");
@@ -1034,7 +1445,7 @@ class SdkRegressionTest {
             assertEquals(committed.getConnectTimeout(), IDaaSCredentialProviderFactory.getHttpConfigSnapshot().getConnectTimeout());
             assertEquals(committed.getReadTimeout(), IDaaSCredentialProviderFactory.getHttpConfigSnapshot().getReadTimeout());
             assertSame(old, HttpClientFactory.getDefaultHttpClient());
-            IDaaSCredentialProviderFactory.init(config());
+            IDaaSCredentialProviderFactory.configure(config());
             assertSame(old, HttpClientFactory.getDefaultHttpClient());
         }
 
@@ -1043,12 +1454,13 @@ class SdkRegressionTest {
                     () -> IDaaSCredentialProviderFactory.init(failedWarmupConfig(dir).toString()));
             assertNull(IDaaSCredentialProviderFactory.getHttpConfigSnapshot());
             assertThrows(ConfigException.class, HttpClientFactory::getDefaultHttpClient);
-            IDaaSCredentialProviderFactory.init(config());
+            IDaaSCredentialProviderFactory.configure(config());
             assertNotNull(HttpClientFactory.getDefaultHttpClient());
         }
 
         private static IDaaSClientConfig config() {
             IDaaSClientConfig config = new IDaaSClientConfig();
+            config.setScope("urn:cloud:idaas:pam|.all");
             config.setIdaasInstanceId("sdk-regression-instance");
             config.setClientId("sdk-regression-client");
             config.setIssuer("https://example.invalid");
@@ -1075,9 +1487,51 @@ class SdkRegressionTest {
             return config;
         }
 
+        private static void checkCompanionRequestContext() {
+            AtomicInteger requests = new AtomicInteger();
+            HttpClient transport = request -> {
+                assertFalse(Thread.holdsLock(IDaaSCredentialProviderFactory.class));
+                requests.incrementAndGet();
+                return new HttpResponse(200, JSONUtil.toJSONString(token("synthetic-token", null, 3600)));
+            };
+            IDaaSClientConfig first = generation(1);
+            first.setDeveloperApiEndpoint("https://first.invalid");
+            first.setOpenApiEndpoint("first-openapi.invalid");
+            first.setIdaasInstanceId("first-instance");
+            first.getHttpConfiguration().setUserAgentApplicationName("first-app");
+            first.getHttpConfiguration().setHttpClient(transport);
+            IDaaSCredentialProviderFactory.configure(first);
+            IDaaSCredentialProviderFactory.RequestContext old = IDaaSCredentialProviderFactory.captureRequestContextWithProvider(null);
+            IDaaSCredentialProviderFactory.RequestContext settings = IDaaSCredentialProviderFactory.captureRequestContext();
+            assertThrows(IllegalStateException.class, settings::getCredentialProvider);
+            assertEquals(0, requests.get());
+
+            IDaaSCredentialProviderFactory.reset();
+            IDaaSClientConfig second = generation(2);
+            second.getHttpConfiguration().setHttpClient(transport);
+            IDaaSCredentialProviderFactory.configure(second);
+            IDaaSCredentialProviderFactory.RequestContext current =
+                    IDaaSCredentialProviderFactory.captureRequestContextWithProvider("custom|read");
+            assertEquals("generation-1", old.getClientId());
+            assertEquals("first-instance", old.getIdaasInstanceId());
+            assertEquals("https://first-openapi.invalid", old.getOpenApiEndpoint());
+            assertEquals("https://first.invalid", old.getDeveloperApiEndpoint());
+            old.getHttpConfiguration().setUserAgentApplicationName("changed");
+            assertEquals("first-app", old.getHttpConfiguration().getUserAgentApplicationName());
+            assertEquals("first-app", settings.getHttpConfiguration().getUserAgentApplicationName());
+            IDaaSMachineCredentialProvider oldProvider = (IDaaSMachineCredentialProvider) old.getCredentialProvider();
+            assertEquals("generation-1", oldProvider.getClientId());
+            assertEquals("generation1|read", oldProvider.getScope());
+            IDaaSMachineCredentialProvider newProvider = (IDaaSMachineCredentialProvider) current.getCredentialProvider();
+            assertEquals("generation-2", newProvider.getClientId());
+            assertEquals("custom|read", newProvider.getScope());
+            assertSame(newProvider, IDaaSCredentialProviderFactory.getIDaaSCredentialProvider("custom|read"));
+            assertEquals(2, requests.get());
+        }
+
         private static void checkDefaultGeneration() throws Exception {
             IDaaSCredentialProviderFactory.reset();
-            IDaaSCredentialProviderFactory.init(generation(0));
+            IDaaSCredentialProviderFactory.configure(generation(0));
             installHttpClient(request -> new HttpResponse(200,
                     JSONUtil.toJSONString(token("synthetic-token", null, 3600))));
             java.util.concurrent.atomic.AtomicBoolean running = new java.util.concurrent.atomic.AtomicBoolean(true);
@@ -1109,7 +1563,7 @@ class SdkRegressionTest {
                     await(firstRead);
                     for (int i = 0; i < 10000 && running.get(); i++) {
                         IDaaSCredentialProviderFactory.reset();
-                        IDaaSCredentialProviderFactory.init(generation(i % 2));
+                        IDaaSCredentialProviderFactory.configure(generation(i % 2));
                     }
                 } catch (Throwable error) {
                     failure.set(error);
@@ -1159,7 +1613,7 @@ class SdkRegressionTest {
                 IDaaSCredentialProviderFactory.reset();
                 IDaaSClientConfig next = config();
                 next.getHttpConfiguration().setConnectTimeout(3000);
-                IDaaSCredentialProviderFactory.init(next);
+                IDaaSCredentialProviderFactory.configure(next);
                 current = HttpClientFactory.getDefaultHttpClient();
             }
             late.join(5000);
@@ -1197,7 +1651,7 @@ class SdkRegressionTest {
                 old.getAuthnConfiguration().setAuthnMethod(TokenAuthnMethod.PKCS7);
                 old.getAuthnConfiguration().setClientDeployEnvironment(environment);
                 old.getAuthnConfiguration().setApplicationFederatedCredentialName("test-federation");
-                IDaaSCredentialProviderFactory.init(old);
+                IDaaSCredentialProviderFactory.configure(old);
                 java.util.concurrent.CountDownLatch entered = new java.util.concurrent.CountDownLatch(1);
                 java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
                 AtomicInteger metadata = new AtomicInteger();
@@ -1222,7 +1676,7 @@ class SdkRegressionTest {
                     next.setClientId("new-generation");
                     next.getAuthnConfiguration().setAuthnMethod(TokenAuthnMethod.CLIENT_SECRET_POST);
                     next.getAuthnConfiguration().setClientSecretEnvVarName("SDK_TEST_SECRET");
-                    IDaaSCredentialProviderFactory.init(next);
+                    IDaaSCredentialProviderFactory.configure(next);
                     release.countDown();
                     com.cloud_idaas.core.provider.IDaaSCredentialProvider previous = creator.get(5, TimeUnit.SECONDS);
                     assertTrue(metadata.get() >= 2, "Exercise the second production metadata HTTP call");
@@ -1243,7 +1697,7 @@ class SdkRegressionTest {
             IDaaSClientConfig config = config();
             config.getAuthnConfiguration().setAuthnMethod(TokenAuthnMethod.CLIENT_SECRET_POST);
             config.getAuthnConfiguration().setClientSecretEnvVarName("SDK_TEST_SECRET");
-            IDaaSCredentialProviderFactory.init(config);
+            IDaaSCredentialProviderFactory.configure(config);
             java.util.concurrent.CountDownLatch entered = new java.util.concurrent.CountDownLatch(1);
             java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
             AtomicInteger requests = new AtomicInteger();
@@ -1298,10 +1752,14 @@ class SdkRegressionTest {
                 config.getAuthnConfiguration().setClientDeployEnvironment(environment);
                 if (environment == ClientDeployEnvironmentEnum.ALIBABA_CLOUD_ECS
                         || environment == ClientDeployEnvironmentEnum.AWS_EC2) {
-                    IDaaSCredentialProviderFactory.init(config);
+                    IDaaSCredentialProviderFactory.configure(config);
+                    Class<?> expected = environment == ClientDeployEnvironmentEnum.AWS_EC2
+                            ? AwsEc2Pkcs7AttestedDocumentProvider.class : AlibabaCloudEcsAttestedDocumentProvider.class;
+                    assertEquals(expected, IDaaSCredentialProviderFactory.getIDaaSTokenExchangeCredentialProvider()
+                            .getAttestedDocumentProvider().getClass());
                 } else {
                     ConfigException exception = assertThrows(ConfigException.class,
-                            () -> IDaaSCredentialProviderFactory.init(config));
+                            () -> IDaaSCredentialProviderFactory.configure(config));
                     assertEquals(com.cloud_idaas.core.domain.constants.ErrorCode.UNSUPPORTED_CLIENT_DEPLOY_ENVIRONMENT.getCode(),
                             exception.getErrorCode());
                     assertThrows(ConfigException.class, IDaaSCredentialProviderFactory::getClientId);
@@ -1310,23 +1768,15 @@ class SdkRegressionTest {
         }
 
         private static void checkHttpReset() throws Exception {
-            Class<?>[] owners = {com.cloud_idaas.core.http.OAuth2TokenUtil.class,
-                    com.cloud_idaas.core.implementation.authentication.oidc.GcpVmOidcTokenProvider.class,
-                    com.cloud_idaas.core.implementation.authentication.pkcs7.AwsEc2Pkcs7AttestedDocumentProvider.class,
-                    com.cloud_idaas.core.implementation.authentication.pkcs7.AlibabaCloudEcsAttestedDocumentProvider.class};
             HttpClient first = HttpClientFactory.getDefaultHttpClient();
-            HttpClient[] delegates = new HttpClient[owners.length];
-            for (int i = 0; i < owners.length; i++) {
-                Field field = owners[i].getDeclaredField("HTTP_CLIENT");
-                field.setAccessible(true);
-                delegates[i] = (HttpClient) field.get(null);
-            }
+            // Capture the same late-bound delegate used by standalone providers prior to reset.
+            HttpClient delegate = HttpClientFactory.forProvider(null);
             IDaaSCredentialProviderFactory.reset();
             assertSame(first, HttpClientFactory.getDefaultHttpClient());
             IDaaSClientConfig next = config();
             next.getHttpConfiguration().setConnectTimeout(3000);
             next.getHttpConfiguration().setReadTimeout(4000);
-            IDaaSCredentialProviderFactory.init(next);
+            IDaaSCredentialProviderFactory.configure(next);
             HttpClient second = HttpClientFactory.getDefaultHttpClient();
             assertNotSame(first, second);
             Field transport = second.getClass().getDeclaredField("okHttpClient");
@@ -1342,14 +1792,12 @@ class SdkRegressionTest {
             });
             com.cloud_idaas.core.http.HttpRequest request = new com.cloud_idaas.core.http.HttpRequest.Builder()
                     .url("https://example.invalid/token").httpMethod(com.cloud_idaas.core.http.HttpMethod.GET).build();
-            for (HttpClient delegate : delegates) {
-                assertEquals("updated-client", delegate.send(request).getBody());
-            }
-            assertEquals(4, calls.get());
+            assertEquals("updated-client", delegate.send(request).getBody());
+            assertEquals(1, calls.get());
             IDaaSCredentialProviderFactory.reset();
             IDaaSClientConfig defaults = config();
             defaults.setHttpConfiguration(null);
-            IDaaSCredentialProviderFactory.init(defaults);
+            IDaaSCredentialProviderFactory.configure(defaults);
             HttpClient defaultClient = HttpClientFactory.getDefaultHttpClient();
             okhttp3.OkHttpClient defaultTransport = (okhttp3.OkHttpClient) transport.get(defaultClient);
             assertEquals(5000, defaultTransport.connectTimeoutMillis());
@@ -1360,6 +1808,7 @@ class SdkRegressionTest {
             IDaaSTokenResponse token = new IDaaSTokenResponse();
             token.setAccessToken(accessToken);
             token.setIdToken("test-id-token");
+            token.setIssuedTokenType(com.cloud_idaas.core.domain.constants.OAuth2Constants.ACCESS_TOKEN_TYPE);
             token.setRefreshToken(refreshToken);
             token.setTokenType("Bearer");
             token.setExpiresIn(3600);
@@ -1393,7 +1842,7 @@ class SdkRegressionTest {
                     auth.setOidcTokenFilePath(mode == 0 ? dir.resolve("explicit.jwt").toString() : null);
                     auth.setOidcTokenFilePathEnvVarName(mode < 2 ? "SDK_TEST_OIDC_FILE" : null);
                     String expectedPath = dir.resolve(mode == 0 ? "explicit.jwt" : mode == 1 ? "custom.jwt" : "platform.jwt").toString();
-                    IDaaSCredentialProviderFactory.init(config);
+                    IDaaSCredentialProviderFactory.configure(config);
                     IDaaSMachineCredentialProvider machine = (IDaaSMachineCredentialProvider)
                             IDaaSCredentialProviderFactory.getIDaaSCredentialProvider();
                     IDaaSMachineTokenExchangeCredentialProvider exchange =
@@ -1409,14 +1858,13 @@ class SdkRegressionTest {
                     IDaaSCredentialProviderFactory.reset();
                     assertEquals(jwt, exchange.getOidcTokenProvider().getOidcToken());
                 }
-                if (env == ClientDeployEnvironmentEnum.KUBERNETES) continue;
                 IDaaSCredentialProviderFactory.reset();
                 IDaaSClientConfig bad = config();
                 bad.getAuthnConfiguration().setAuthnMethod(TokenAuthnMethod.OIDC);
                 bad.getAuthnConfiguration().setApplicationFederatedCredentialName("test-federation");
                 bad.getAuthnConfiguration().setClientDeployEnvironment(env);
                 bad.getAuthnConfiguration().setOidcTokenFilePathEnvVarName("SDK_TEST_MISSING_PATH");
-                IDaaSCredentialProviderFactory.init(bad);
+                IDaaSCredentialProviderFactory.configure(bad);
                 assertThrows(ConfigException.class, IDaaSCredentialProviderFactory::getIDaaSCredentialProvider);
                 assertThrows(ConfigException.class, IDaaSCredentialProviderFactory::getIDaaSTokenExchangeCredentialProvider);
             }
@@ -1455,16 +1903,16 @@ class SdkRegressionTest {
             IDaaSCredentialProviderFactory.reset();
             IDaaSClientConfig invalid = config();
             invalid.setClientId(null);
-            assertThrows(ConfigException.class, () -> IDaaSCredentialProviderFactory.init(invalid));
+            assertThrows(ConfigException.class, () -> IDaaSCredentialProviderFactory.configure(invalid));
             assertThrows(ConfigException.class, IDaaSCredentialProviderFactory::getClientId);
-            IDaaSCredentialProviderFactory.init(config());
+            IDaaSCredentialProviderFactory.configure(config());
             assertEquals("sdk-regression-client", IDaaSCredentialProviderFactory.getClientId());
         }
 
         private static void checkConcurrentInitialization(Path dir) throws Exception {
             for (boolean fail : new boolean[]{true, false}) {
                 IDaaSCredentialProviderFactory.reset();
-                IDaaSCredentialProviderFactory.init(config());
+                IDaaSCredentialProviderFactory.configure(config());
                 java.util.concurrent.CountDownLatch entered = new java.util.concurrent.CountDownLatch(1);
                 java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
                 java.util.concurrent.CountDownLatch readersStarted = new java.util.concurrent.CountDownLatch(2);
@@ -1527,10 +1975,7 @@ class SdkRegressionTest {
                 config.getAuthnConfiguration().setAuthnMethod(TokenAuthnMethod.OIDC);
                 config.getAuthnConfiguration().setApplicationFederatedCredentialName("test-federation");
                 config.getAuthnConfiguration().setClientDeployEnvironment(env);
-                if (env == ClientDeployEnvironmentEnum.KUBERNETES) {
-                    config.getAuthnConfiguration().setOidcTokenFilePathEnvVarName("SDK_TEST_MISSING_PATH");
-                }
-                IDaaSCredentialProviderFactory.init(config);
+                IDaaSCredentialProviderFactory.configure(config);
                 FileOidcTokenProvider provider = (FileOidcTokenProvider)
                         IDaaSCredentialProviderFactory.getIDaaSTokenExchangeCredentialProvider().getOidcTokenProvider();
                 String expected = env == ClientDeployEnvironmentEnum.ALIBABA_CLOUD_ACK
@@ -1576,12 +2021,36 @@ class SdkRegressionTest {
                 config.getAuthnConfiguration().setApplicationFederatedCredentialName("test-federation");
                 config.getAuthnConfiguration().setClientX509Certificate("test-certificate");
                 config.getAuthnConfiguration().setX509CertChains("test-chain");
-                IDaaSCredentialProviderFactory.init(config);
+                IDaaSCredentialProviderFactory.configure(config);
                 assertEquals("signed-token", IDaaSCredentialProviderFactory.getIDaaSCredentialProvider().getCredential().getAccessToken());
                 assertEquals("signed-token", IDaaSCredentialProviderFactory.getIDaaSTokenExchangeCredentialProvider()
                         .getCredential("subject", "urn:ietf:params:oauth:token-type:access_token", null).getAccessToken());
             }
             assertEquals(4, requests.get());
+        }
+
+        private static void checkLazyHuman(Path dir) throws Exception {
+            IDaaSClientConfig config = config();
+            IdentityAuthenticationConfiguration auth = config.getAuthnConfiguration();
+            auth.setAuthnMethod(TokenAuthnMethod.OIDC);
+            auth.setIdentityType(com.cloud_idaas.core.domain.constants.AuthenticationIdentityEnum.HUMAN);
+            auth.setClientDeployEnvironment(ClientDeployEnvironmentEnum.COMPUTER);
+            auth.setHumanAuthenticateClientId("human");
+            auth.setApplicationFederatedCredentialName("human-federation");
+            config.setDeviceAuthorizationEndpoint("https://example.invalid/device");
+            AtomicInteger calls = new AtomicInteger();
+            config.getHttpConfiguration().setHttpClient(request -> {
+                assertEquals("cached-human", request.getFormBody().get("client_assertion").get(0));
+                calls.incrementAndGet();
+                return new HttpResponse(200, JSONUtil.toJSONString(token("machine", null, 3600)));
+            });
+            IDaaSCredentialProviderFactory.configure(config);
+            assertEquals(0, calls.get());
+            Files.write(dir.resolve("human.json"), JSONUtil.toJSONBytes(token("cached-human", "refresh", 3600)));
+            assertEquals("machine", IDaaSCredentialProviderFactory.getIDaaSCredentialProvider().getBearerToken());
+            assertEquals("machine", IDaaSCredentialProviderFactory.getIDaaSTokenExchangeCredentialProvider()
+                    .getIssuedToken("subject", com.cloud_idaas.core.domain.constants.OAuth2Constants.ACCESS_TOKEN_TYPE, null));
+            assertEquals(2, calls.get());
         }
 
         private static void checkEmptyHumanRefresh(Path dir) throws Exception {
@@ -1600,7 +2069,9 @@ class SdkRegressionTest {
 
         private static void checkHumanCache(Path dir, boolean expiring) throws Exception {
             Path cache = dir.resolve("human.json");
-            Files.write(cache, JSONUtil.toJSONBytes(token("cached-access", "old-refresh", expiring ? 1 : 3600)));
+            IDaaSTokenResponse persisted = token("cached-access", "old-refresh", expiring ? 1 : 3600);
+            if (!expiring) persisted.setExpiresIn(0); // Old cache files may contain just expires_at.
+            Files.write(cache, JSONUtil.toJSONBytes(persisted));
             AtomicInteger requests = new AtomicInteger();
             installHttpClient(request -> {
                 assertEquals("refresh_token", request.getFormBody().get("grant_type").get(0));
@@ -1623,6 +2094,36 @@ class SdkRegressionTest {
             IDaaSTokenResponse saved = JSONUtil.parseObject(new String(Files.readAllBytes(cache), StandardCharsets.UTF_8), IDaaSTokenResponse.class);
             assertEquals("rotated-refresh", saved.getRefreshToken());
             assertEquals("access-3", saved.getAccessToken());
+        }
+
+        private static void checkHumanClock(Path dir) throws Exception {
+            Instant now = Instant.parse("2000-01-01T00:00:00Z");
+            Clock clock = Clock.fixed(now, ZoneOffset.UTC);
+            Path cache = dir.resolve("human.json");
+            AtomicInteger requests = new AtomicInteger();
+            installHttpClient(request -> {
+                assertEquals("refresh_token", request.getFormBody().get("grant_type").get(0));
+                requests.incrementAndGet();
+                IDaaSTokenResponse renewed = token("renewed", null, 3600);
+                renewed.setExpiresAt(now.plusSeconds(3600).getEpochSecond());
+                return new HttpResponse(200, JSONUtil.toJSONString(renewed));
+            });
+            for (int secondsRemaining : new int[]{3600, 60}) {
+                IDaaSTokenResponse persisted = token("cached", "refresh", secondsRemaining);
+                persisted.setExpiresAt(now.plusSeconds(secondsRemaining).getEpochSecond());
+                Files.write(cache, JSONUtil.toJSONBytes(persisted));
+                int previousCalls = requests.get();
+                HumanFederatedOidcTokenProvider provider = HumanFederatedOidcTokenProvider.builder()
+                        .clientId("human-client").tokenEndpoint("https://example.invalid/token")
+                        .deviceAuthorizationEndpoint("https://example.invalid/device").clock(clock).build();
+                boolean nearExpiry = secondsRemaining == 60;
+                assertEquals(nearExpiry ? "renewed" : "cached", provider.getOidcToken());
+                assertEquals(previousCalls + (nearExpiry ? 1 : 0), requests.get());
+                RefreshResult<IDaaSTokenResponse> refreshed = provider.refreshCredential();
+                assertEquals(now.plusSeconds(3600).getEpochSecond(), refreshed.getValue().getExpiresAt());
+                assertEquals(now.plusSeconds(2400), refreshed.getPrefetchTime());
+                assertEquals(now.plusSeconds(2880), refreshed.getStaleTime());
+            }
         }
     }
 }

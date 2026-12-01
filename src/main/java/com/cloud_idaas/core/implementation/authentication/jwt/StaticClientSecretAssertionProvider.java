@@ -1,5 +1,6 @@
 package com.cloud_idaas.core.implementation.authentication.jwt;
 
+import com.cloud_idaas.core.domain.constants.ErrorCode;
 import com.cloud_idaas.core.exception.CredentialException;
 import com.cloud_idaas.core.provider.JwtClientAssertionProvider;
 import org.jose4j.jws.AlgorithmIdentifiers;
@@ -61,13 +62,22 @@ public class StaticClientSecretAssertionProvider implements JwtClientAssertionPr
 
         JsonWebSignature jws = new JsonWebSignature();
         jws.setPayload(claims.toJson());
-        jws.setKey(new HmacKey(clientSecretSupplier.get().getBytes(StandardCharsets.UTF_8)));
+        String secret = clientSecretSupplier == null ? null : clientSecretSupplier.get();
+        if (secret == null || secret.trim().isEmpty()) {
+            throw new CredentialException(ErrorCode.MISSING_CLIENT_SECRET.getCode(), "JWT client secret is missing.");
+        }
+        byte[] key = secret.getBytes(StandardCharsets.UTF_8);
+        if (key.length < 32) {
+            throw new CredentialException(ErrorCode.CLIENT_ASSERTION_SIGNING_FAILED.getCode(),
+                    "HS256 client assertion signing requires a secret of at least 32 UTF-8 bytes.");
+        }
+        jws.setKey(new HmacKey(key));
 
         jws.setAlgorithmHeaderValue(AlgorithmIdentifiers.HMAC_SHA256);
         try {
             return jws.getCompactSerialization();
         } catch (JoseException e) {
-            throw new CredentialException(e.getMessage(), e);
+            throw new CredentialException(ErrorCode.CLIENT_ASSERTION_SIGNING_FAILED.getCode(), "Could not sign the client assertion.");
         }
     }
 }

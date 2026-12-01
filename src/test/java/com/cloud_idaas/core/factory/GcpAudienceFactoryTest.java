@@ -43,7 +43,7 @@ class GcpAudienceFactoryTest {
                 .getBytes(StandardCharsets.UTF_8)) + ".";
         clientField.set(null, (HttpClient) request -> request.getUrl().contains("metadata.google.internal")
                 ? new HttpResponse(200, jwt)
-                : new HttpResponse(200, "{\"access_token\":\"test-token\",\"expires_in\":3600}"));
+                : new HttpResponse(200, "{\"access_token\":\"test-token\",\"token_type\":\"Bearer\",\"issued_token_type\":\"urn:ietf:params:oauth:token-type:access_token\",\"expires_in\":3600}"));
     }
 
     @AfterEach
@@ -62,7 +62,7 @@ class GcpAudienceFactoryTest {
     })
     void machineAndExchangeUseIssuerOrigin(String issuer, String expected) {
         IDaaSCredentialProviderFactory.reset();
-        IDaaSCredentialProviderFactory.init(config(issuer));
+        IDaaSCredentialProviderFactory.configure(config(issuer));
         IDaaSMachineCredentialProvider machine = (IDaaSMachineCredentialProvider)
                 IDaaSCredentialProviderFactory.getIDaaSCredentialProvider();
         assertEquals(expected, ((GcpVmOidcTokenProvider) machine.getOidcTokenProvider()).getAudience());
@@ -74,7 +74,7 @@ class GcpAudienceFactoryTest {
     @ValueSource(strings = {"/relative/path", "https:///missing-host", "https://bad host/path"})
     void invalidIssuerFailsBeforeRequestingMetadata(String issuer) {
         IDaaSCredentialProviderFactory.reset();
-        IDaaSCredentialProviderFactory.init(config(issuer));
+        IDaaSCredentialProviderFactory.configure(config(issuer));
         assertThrows(ConfigException.class, IDaaSCredentialProviderFactory::getIDaaSCredentialProvider);
         assertThrows(ConfigException.class, IDaaSCredentialProviderFactory::getIDaaSTokenExchangeCredentialProvider);
         if (issuer.equals("https:///missing-host")) {
@@ -84,7 +84,7 @@ class GcpAudienceFactoryTest {
             assertEquals(issuer, ((java.net.URISyntaxException) failure.getCause()).getInput());
         }
         IDaaSCredentialProviderFactory.reset();
-        IDaaSCredentialProviderFactory.init(config("https://valid.example.com/path"));
+        IDaaSCredentialProviderFactory.configure(config("https://valid.example.com/path"));
         assertNotNull(IDaaSCredentialProviderFactory.getIDaaSCredentialProvider());
     }
 
@@ -92,6 +92,7 @@ class GcpAudienceFactoryTest {
         IDaaSClientConfig config = new IDaaSClientConfig();
         config.setIdaasInstanceId("idaas_test");
         config.setClientId("app_test");
+        config.setScope("test|read");
         config.setIssuer(issuer);
         config.setTokenEndpoint("https://idaas.example.com/token");
         IdentityAuthenticationConfiguration authn = new IdentityAuthenticationConfiguration();

@@ -8,6 +8,8 @@ import com.cloud_idaas.core.implementation.AbstractRefreshedCredentialProvider;
 import com.cloud_idaas.core.provider.Pkcs7AttestedDocumentProvider;
 
 import java.time.Instant;
+import java.time.Duration;
+import java.time.Clock;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -24,7 +26,7 @@ public class AwsEc2Pkcs7AttestedDocumentProvider extends AbstractRefreshedCreden
 
     private final long tokenTtlSeconds;
 
-    private static final HttpClient HTTP_CLIENT = request -> HttpClientFactory.getDefaultHttpClient().send(request);
+    private final HttpClient httpClient;
 
     /**
      * Creates a provider with the default IMDSv2 token TTL.
@@ -36,6 +38,7 @@ public class AwsEc2Pkcs7AttestedDocumentProvider extends AbstractRefreshedCreden
 
     protected AwsEc2Pkcs7AttestedDocumentProvider(AwsEc2Pkcs7AttestedDocumentProviderBuilder builder) {
         super(builder);
+        this.httpClient = HttpClientFactory.forProvider(builder.httpClient);
         this.tokenTtlSeconds = builder.tokenTtlSeconds;
     }
 
@@ -56,8 +59,9 @@ public class AwsEc2Pkcs7AttestedDocumentProvider extends AbstractRefreshedCreden
                 .url(EC2_META_SERVER_TOKEN_URL)
                 .httpMethod(HttpMethod.PUT)
                 .headers(tokenHeaders)
+                .redactErrorBody(true)
                 .build();
-        HttpResponse tokenResponse = HTTP_CLIENT.send(tokenRequest);
+        HttpResponse tokenResponse = httpClient.send(tokenRequest);
         String token = tokenResponse.getBody();
         if (token != null) {
             token = token.trim();
@@ -72,8 +76,9 @@ public class AwsEc2Pkcs7AttestedDocumentProvider extends AbstractRefreshedCreden
                 .url(EC2_META_SERVER_PKCS7_URL)
                 .httpMethod(HttpMethod.GET)
                 .headers(docHeaders)
+                .redactErrorBody(true)
                 .build();
-        HttpResponse docResponse = HTTP_CLIENT.send(docRequest);
+        HttpResponse docResponse = httpClient.send(docRequest);
         String document = docResponse.getBody();
         if (document != null) {
             // Metadata responses contain wrapped Base64; IDaaS expects a single-line assertion.
@@ -83,10 +88,15 @@ public class AwsEc2Pkcs7AttestedDocumentProvider extends AbstractRefreshedCreden
             throw new CredentialException("EmptyEc2IdentityDocument", "EC2 returned an empty RSA-2048 identity document");
         }
 
-        long now = System.currentTimeMillis() / 1000L;
+        // IMDSv2 session TTL also sets our local reread interval. The signed document has
+        // its own lifecycle; EIAM validates its signature against the configured trust-source window.
+        Instant received = clock.instant();
+        Duration cacheLifetime = Duration.ofSeconds(tokenTtlSeconds);
+        Instant cacheDeadline = received.plus(cacheLifetime);
         return RefreshResult.builder(document)
-                .staleTime(Instant.ofEpochSecond(now + this.tokenTtlSeconds))
-                .prefetchTime(Instant.ofEpochSecond(now + this.tokenTtlSeconds / 2))
+                .prefetchTime(received.plus(cacheLifetime.dividedBy(2)))
+                .staleTime(cacheDeadline.minus(cacheLifetime.dividedBy(5)))
+                .expiresAt(cacheDeadline)
                 .build();
     }
 
@@ -98,6 +108,18 @@ public class AwsEc2Pkcs7AttestedDocumentProvider extends AbstractRefreshedCreden
             extends AbstractRefreshedCredentialProvider.BuilderImpl<AwsEc2Pkcs7AttestedDocumentProvider, AwsEc2Pkcs7AttestedDocumentProviderBuilder> {
 
         private long tokenTtlSeconds = DEFAULT_TOKEN_TTL_SECONDS;
+
+        private HttpClient httpClient;
+
+        public AwsEc2Pkcs7AttestedDocumentProviderBuilder httpClient(HttpClient value) {
+            if (value == null) throw new IllegalArgumentException("httpClient cannot be null");
+            this.httpClient = value;
+            return this;
+        }
+
+        public AwsEc2Pkcs7AttestedDocumentProviderBuilder clock(Clock value) {
+            return withClock(value);
+        }
 
         private AwsEc2Pkcs7AttestedDocumentProviderBuilder() {}
 

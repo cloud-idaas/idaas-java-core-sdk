@@ -1,5 +1,6 @@
 package com.cloud_idaas.core.util;
 
+import com.cloud_idaas.core.domain.constants.ErrorCode;
 import com.cloud_idaas.core.exception.ConfigException;
 import com.cloud_idaas.core.provider.PluginCredentialProvider;
 
@@ -19,12 +20,12 @@ public class PluginCredentialProviderUtil {
     }
 
     public static PluginCredentialProvider getPluginCredentialProvider(String pluginName){
-        if (pluginName == null){
-            throw new ConfigException("PluginName can not be empty.");
+        if (StringUtil.isBlank(pluginName)) {
+            throw new ConfigException(ErrorCode.PLUGIN_NAME_NOT_FOUND.getCode(), "PluginName can not be empty.");
         }
         PluginCredentialProvider pluginCredentialProvider = PLUGIN_CREDENTIAL_PROVIDER_MAP.get(pluginName);
         if (pluginCredentialProvider == null){
-            throw new ConfigException(String.format("%s Plugin not found", pluginName));
+            throw new ConfigException(ErrorCode.PLUGIN_NAME_NOT_FOUND.getCode(), String.format("%s Plugin not found", pluginName));
         }
         return pluginCredentialProvider;
     }

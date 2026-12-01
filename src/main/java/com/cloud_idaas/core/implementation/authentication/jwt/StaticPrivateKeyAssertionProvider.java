@@ -19,7 +19,6 @@ import java.util.UUID;
 
 public class StaticPrivateKeyAssertionProvider implements JwtClientAssertionProvider {
 
-    private final String privateKeyString;
     private final transient PrivateKey privateKey;
 
     private String clientId;
@@ -27,11 +26,13 @@ public class StaticPrivateKeyAssertionProvider implements JwtClientAssertionProv
     private String scope;
 
     public StaticPrivateKeyAssertionProvider(String privateKeyString) {
-        this.privateKeyString = privateKeyString;
+        if (privateKeyString == null || privateKeyString.trim().isEmpty()) {
+            throw new CredentialException(ErrorCode.MISSING_PRIVATE_KEY.getCode(), "JWT private key is missing.");
+        }
         try {
             this.privateKey = PkiUtil.parsePrivateKeyFromPem(privateKeyString);
-        } catch (NoSuchAlgorithmException | InvalidKeySpecException e) {
-            throw new CredentialException(e.getMessage(),  e);
+        } catch (NoSuchAlgorithmException | InvalidKeySpecException | IllegalArgumentException e) {
+            throw new CredentialException(ErrorCode.INVALID_PRIVATE_KEY.getCode(), "Could not read the JWT private key.");
         }
     }
 
@@ -96,14 +97,14 @@ public class StaticPrivateKeyAssertionProvider implements JwtClientAssertionProv
                         "Unsupported EC curve with order bit length: " + orderBitLength);
             }
         } else {
-            throw new CredentialException(ErrorCode.NOT_SUPPORTED_WEB_KEY.getCode(), "Not supported web key: " + privateKey);
+            throw new CredentialException(ErrorCode.NOT_SUPPORTED_WEB_KEY.getCode(), "Unsupported private key algorithm.");
         }
 
         jws.setAlgorithmHeaderValue(algorithm);
         try {
             return jws.getCompactSerialization();
         } catch (JoseException e) {
-            throw new CredentialException(e.getMessage(),  e);
+            throw new CredentialException(ErrorCode.CLIENT_ASSERTION_SIGNING_FAILED.getCode(), "Could not sign the client assertion.");
         }
     }
 }

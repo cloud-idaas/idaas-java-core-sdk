@@ -29,7 +29,7 @@ IDaaS（身份即服务）M2M 产品的 Java SDK，为开发者提供便捷的�
     <groupId>com.cloud-idaas</groupId>
     <artifactId>idaas-java-core-sdk</artifactId>
     <!--以下版本号请替换为 SDK 的最新版本号-->
-    <version>0.0.8-beta</version>
+    <version>0.0.9-beta</version>
 </dependency>
 ```
 
@@ -129,13 +129,13 @@ IDaaSCredentialProviderFactory.init("/.../client-config.json");
 | PKCS7 | clientDeployEnvironment | 部署环境，支持 `ALIBABA_CLOUD_ECS`、`AWS_EC2`。 |
 | OIDC | applicationFederatedCredentialName | OIDC 的联邦凭证名称。需提前创建联邦信任源，相关配置可参考：创建联邦凭证。                                                                                                                                                                                                                                                                                       |
 | OIDC | clientDeployEnvironment | 部署环境，支持 `KUBERNETES`、`AWS_EKS`、`ALIBABA_CLOUD_ACK`、`GOOGLE_VM`、`COMPUTER`（复用已初始化的人工登录 Provider）。 |
-| OIDC | oidcTokenFilePath | 可选，文件型 OIDC 身份的 Token 路径。`KUBERNETES` 按显式路径、`oidcTokenFilePathEnvVarName`、默认路径 `/var/run/secrets/kubernetes.io/serviceaccount/token` 回退。EKS/ACK 使用各自的平台变量和默认路径，详见下文“EKS 配置与工厂重试”。GCP 使用元数据服务，COMPUTER 复用人工登录，均不使用该文件配置。 |
+| OIDC | oidcTokenFilePath | Kubernetes 优先使用显式路径。如果配置了 `oidcTokenFilePathEnvVarName`，该变量必须含有路径。早期版本在变量缺失时仍会使用默认 ServiceAccount 文件。本版本若需使用 `/var/run/secrets/kubernetes.io/serviceaccount/token`，请省略这两项配置。EKS 和 ACK 使用各自的平台默认值。GCP 和 COMPUTER 不读取文件。 |
 | OIDC | oidcTokenFilePathEnvVarName | 可选，仅用于 Kubernetes/EKS/ACK 等文件型身份；未指定 `oidcTokenFilePath` 时，使用该字段指定的环境变量读取 Token 路径。各环境的缺失变量处理与后续回退顺序见下文说明。 |
 | PCA | applicationFederatedCredentialName | PCA 的联邦凭证名称。需提前创建联邦信任源，相关配置可参考：创建联邦凭证。                                                                                                                                                                                                                                                                                        |
 | PCA | clientX509Certificate | 终端证书，格式为：<br>`-----BEGIN CERTIFICATE----- xxx -----END CERTIFICATE-----`                                                                                                                                                                                                                                                      |
 | PCA | x509CertChains | 中间证书列表，多张证书使用换行拼接，格式为：<br>`-----BEGIN CERTIFICATE----- xxx -----END CERTIFICATE----- -----BEGIN CERTIFICATE----- xxx -----END CERTIFICATE-----`                                                                                                                                                                               |
 | PCA | privateKeyEnvVarName | 字段值为环境变量名称，通过该环境变量读取 M2M 客户端应用的 Private Key。                                                                                                                                                                                                                                                                                  |
-| PLUGIN | pluginName | pluginName 为扩展插件名，目前只支持 `alibabacloudPluginCredentialProvider`，即阿里云 OpenAPI 认证方式。<br>*配置 RAM 权限，参考[阿里云 OpenAPI 认证](https://help.aliyun.com/zh/idaas/eiam/developer-reference/alibaba-cloud-openapi-authentication?spm=a2c4g.11186623.help-menu-111120.d_4_2_2_1.75c47c06DzCKYj&scm=20140722.H_3024776._.OR_help-T_cn~zh-V_1)。 |
+| PLUGIN | pluginName | 填写由 ServiceLoader 注册的插件名。阿里云 OpenAPI 插件的名称是 `alibabacloudPluginCredentialProvider`。<br>*配置 RAM 权限，参考[阿里云 OpenAPI 认证](https://help.aliyun.com/zh/idaas/eiam/developer-reference/alibaba-cloud-openapi-authentication?spm=a2c4g.11186623.help-menu-111120.d_4_2_2_1.75c47c06DzCKYj&scm=20140722.H_3024776._.OR_help-T_cn~zh-V_1)。 |
 
 ## 配置参数示例
 
@@ -317,7 +317,10 @@ IDaaSCredentialProviderFactory.init();
 - `samples/ObtainTokenSample.java` - 获取 Access Token 示例
 
 ```java
-public class ObtainTokenSample{
+import com.cloud_idaas.core.factory.IDaaSCredentialProviderFactory;
+import com.cloud_idaas.core.provider.IDaaSCredentialProvider;
+
+public class ObtainTokenSample {
 
     public static void main(String[] args) {
 
@@ -337,7 +340,10 @@ public class ObtainTokenSample{
         // perform token exchange
         String accessToken = credentialProvider.getBearerToken();
 
-        System.out.println(accessToken);
+        if (accessToken == null || accessToken.trim().isEmpty()) {
+            throw new IllegalStateException("No access token returned");
+        }
+        System.out.println("Access token obtained");
     }
 }
 ```
@@ -355,7 +361,7 @@ public class ObtainTokenSample{
 ```java
 import com.cloud_idaas.core.factory.IDaaSCredentialProviderFactory;
 import com.cloud_idaas.core.provider.IDaaSTokenExchangeCredentialProvider;
-import com.cloud_idaas.core.util.OAuth2Constants;
+import com.cloud_idaas.core.domain.constants.OAuth2Constants;
 
 public class TokenExchangeSample {
 
@@ -365,7 +371,10 @@ public class TokenExchangeSample {
         IDaaSCredentialProviderFactory.init();
 
         // 要交换的主体令牌
-        String subjectToken = "";
+        String subjectToken = System.getenv("IDAAS_SAMPLE_SUBJECT_TOKEN");
+        if (subjectToken == null || subjectToken.trim().isEmpty()) {
+            throw new IllegalArgumentException("Set IDAAS_SAMPLE_SUBJECT_TOKEN before running the exchange sample");
+        }
 
         // 使用配置文件中的 scope 获取令牌交换凭证提供器
         // IDaaSTokenExchangeCredentialProvider tokenExchangeCredentialProvider =
@@ -384,7 +393,10 @@ public class TokenExchangeSample {
                 OAuth2Constants.ACCESS_TOKEN_TYPE
         );
 
-        System.out.println(accessToken);
+        if (accessToken == null || accessToken.trim().isEmpty()) {
+            throw new IllegalStateException("No access token returned");
+        }
+        System.out.println("Access token obtained");
     }
 }
 ```
@@ -401,6 +413,25 @@ public class TokenExchangeSample {
 
 1. **令牌降级**：将具有较宽权限的令牌交换为具有有限范围的令牌
 2. **服务间访问**：在服务之间传递相同的用户身份以获取所需的访问令牌
+
+## 从 0.0.8-beta 迁移到本地 0.0.9-beta 候选版
+
+在 Core 仓运行 `mvn -Dgpg.skip=true install` 安装 0.0.9-beta 候选包。在配置中显式指定默认 scope。原先依赖 PAM 默认权限的应用可配置 `"scope": "urn:cloud:idaas:pam|.all"`。同一配置代次下，普通 Provider 对顺序、重复和分隔空白不同的等价权限集合复用缓存。
+文件和对象的 `init` 都会在返回前完成默认 scope 的首次认证。启动时需要可用的网络、源凭据以及适用的人机交互条件。若应用需要延后认证，可用 `configure(config)` 配置，再在获取 Provider 时认证。
+
+`authnMethod` 为 `NONE` 时，`configure(config)` 支持读取配置及 HTTP 设置。获取凭据提供者或 Token Exchange 提供者时必须显式配置认证方式。
+访问令牌缓存默认采用 `LENIENT`。等待刷新失败时，只有期限已知且交付时仍有效的旧令牌可以回退。需要在等待阶段立即暴露刷新错误的应用可在顶层配置 `"staleValueBehavior": "STRICT"`。后台预取会改变下一次网络请求的时间。直接调用通用 `CachedResultSupplier.Builder` 的业务保留 `ALLOW` 默认值，可在刷新失败时回退到没有已知期限的旧值。
+Basic 普通取令牌和 Token Exchange 均通过 Authorization 头发送原始 UTF-8 凭据。旧版还在表单中发送 client_id，本版已移除该字段；升级前请核对自定义网关能否从 Basic 头读取客户端身份。自定义传输和企业 CA 分别通过 `HttpConfiguration.setHttpClient` 和 `setTrustManager` 设置。旧文件若设有 `unsafeIgnoreSSLCert=true`，升级时需迁移到受信任 CA。Bean setter 无法授权跳过校验；本地测试确需跳过时，可在代码中显式调用 `disableTlsVerificationForTesting()`。UA 默认包含主机名，可通过 `userAgentHostnameEnabled=false` 关闭。可选的主机别名、应用及部署标签每项最多 255 个 ASCII 标签字符，空字符串按未配置处理。
+
+为避免泄露凭据，HTTP 传输异常会移除原始异常消息和 cause，普通 OAuth 请求也遵循这一规则。已识别的 DNS、TLS 握手和连接故障会在异常消息中附上对应的 JDK 异常类别。处理 `ClientException` 或 `ServerException` 时，可通过 `getStatusCode()`、`getErrorCode()` 和 `getRequestId()` 获取可用的诊断字段。默认传输使用 `Connect Timeout` 和 `Read Timeout` 分别标识连接超时和读取超时。整个请求超时或无法确定所处阶段时使用 `Request Timeout`。
+
+普通和交换 Provider 的 Builder 可用 `httpClient(client)` 显式借用应用客户端，reset 后继续使用该实例。ECS 和 EC2 元数据 Provider 的 Builder 也支持独立客户端。用于代理或企业 CA 的客户端由应用管理。将配置序列化为 Java 对象流或 JSON 后，恢复时先重新注入原客户端或信任管理器。升级与回退均需保留这些进程内依赖的装配。各 Builder 的 `clock(clock)` 可用于期限边界测试。
+
+默认 UA 使用 `idaas-java-core-sdk/0.0.9-beta` 和真实运行环境。可在 httpConfiguration 中配置 `userAgentHostname`、`userAgentApplicationName`、`userAgentApplicationVersion` 和 `userAgentDeploymentEnvironment`。`userAgentOverride` 设置完整 UA。在自有 SDK 内可用 `UserAgentContext.withComponents(components, operation)` 仅在该调用期间追加“仓库名/制品版本”。
+
+工厂调用插件时可通过 `getCredentialForRequest(PluginCredentialRequest)` 把不可变身份参数交给工作线程。旧插件可继续同步读取静态 getter。多代身份重叠时，无上下文线程读取歧义身份会收到 `AmbiguousPluginIdentity`。 异步任务若在回调结束后使用静态身份 getter 或按名调用另一插件，须先在回调内用 `IDaaSCredentialProviderFactory.bindPluginTask(task)` 绑定身份，再提交给线程池。未绑定的延迟任务读取执行时的工厂配置。
+
+工厂重置后，已绑定任务继续使用绑定时的身份，其他线程可以读取新配置。如果任务用旧身份调用插件，在该回调结束前，无上下文的读取仍会进行歧义检查。将工作继续转交给其他执行器时，应逐次绑定任务。
 
 ## EKS 配置与工厂重试
 
@@ -420,23 +451,21 @@ master／0.0.7 不支持当前 EKS 配置，不能作为保留 EKS 能力的直�
 显式配置的路径环境变量必须存在且非空。
 ACK 使用相同顺序，平台变量为 `ALIBABA_CLOUD_OIDC_TOKEN_FILE`，并保留 ACK 默认路径。
 直接使用 EKS/ACK builder 时，路径同样按显式 `oidcTokenFilePath`、对应平台环境变量、平台默认路径选择；空白平台变量按未设置处理。
-历史 Kubernetes 路径回退不变。
+Kubernetes 显式选择的路径环境变量也必须有值。每次重新进行源认证时均重读当前投射文件。
 
 `identityType` 省略时仍默认为 `CLIENT`；显式配置时必须使用精确的 `CLIENT` 或 `HUMAN`。
 此前小写、未知字符串或 `null` 会被解析为 `null`，跳过 HUMAN 分支；其他配置满足机器认证条件时，仍可能继续认证。
 升级后这类配置会在初始化阶段被拒绝，请先修正配置。该校验只发生在工厂初始化入口：配置文件 `init` 和 `init(config)` 的空枚举校验；
 通用 Gson 解析行为未改变，未知枚举名仍会解析为 `null`。
-`authnMethod` 也必须使用精确枚举名；此前非法枚举名可能在创建 Provider 时以 NPE 失败，现在初始化时明确报配置错误。省略时仍保留 `NONE` 默认值。
+`authnMethod` 也必须使用精确枚举名；此前非法枚举名可能在创建 Provider 时以 NPE 失败，现在初始化时明确报配置错误。使用就绪初始化时必须显式配置认证方式。
 PKCS7/OIDC 下，环境名称的大小写、空白错误会提示正确拼写，但不会自动纠正或接受；其他认证方式继续忽略无关环境字段（已移除的 `AWS_ESK` 除外）。
 文件初始化失败后，可继续使用原 `init()` 重试。
 `reset()` 清理工厂状态；已返回给调用方的 Provider 仍可使用。
 重新初始化后，SDK OAuth 和元数据请求使用新的连接/读取超时；不强制关闭旧 HTTP Client 引用及在途请求。
 PKCS7 工厂配置仅接受 `ALIBABA_CLOUD_ECS`、`AWS_EC2`，其他环境在初始化时明确报错。
-默认STRICT凭证缓存受真实Token过期时间约束；刷新失败或等待锁超时不会返回已过期Token。
-直接使用缓存Supplier时，原有ALLOW选项保持可用。
 若新取回的值已经处于预取窗口，不会立即为该版本再次预取；仍未到软刷新时间时复用该值，到 `staleTime` 后照常刷新，失败后的重试及硬过期检查保持有效。
 同一线程递归创建同一个 Provider（包括 scope 依赖环）会明确报错，避免自等待；不同 scope 的无环依赖仍可使用。
-配置 getter 读取已校验的独立快照，不等待文件初始化预热，插件工作线程也可读取；若预热失败，读快照会撤销，下一次已校验配置发布前查询会报未初始化。配置查询成功不表示预热或认证成功。
+配置 getter 读取已校验的独立快照，不等待文件初始化预热，身份明确时插件工作线程也可读取；若预热失败，读快照会撤销，下一次已校验配置发布前查询会报未初始化。配置查询成功不表示预热或认证成功。
 文件方式的 `PLUGIN` 预热会释放工厂锁，支持通过已有工作线程获取另一个无环 scope 的 Provider；因此 PLUGIN 预热期间允许查询 Provider，与 master 一致，但查询成功不表示外层初始化完成。其他认证方式保留初始化等待屏障。
 并发 `init` 在工厂锁外等待 PLUGIN 预热结束；插件不得同步等待工作线程再次调用 `init`，也应避免跨线程 scope 依赖环。`reset` 可以替换正在预热的代次，旧初始化不得回写新代状态。
 首次启动、尚无成功的 HTTP 配置时，工作线程可使用隔离的候选客户端；预热失败后，后续全局查询不再使用该候选，但已发出的原始客户端引用不会被强制关闭或撤销。若已有成功配置，工作线程和其他线程继续使用它，直到新初始化成功提交。初始化线程的临时超时作用域不会继承到工作线程。

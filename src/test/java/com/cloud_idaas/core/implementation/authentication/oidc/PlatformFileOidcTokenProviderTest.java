@@ -27,14 +27,14 @@ class PlatformFileOidcTokenProviderTest {
                 AlibabaCloudAckOidcTokenProvider.builder().build().getOidcTokenFilePath());
     }
 
-    @Test void allProvidersReadExplicitFileAndRetainValidCachedToken() throws Exception {
+    @Test void allProvidersReadRotatedFileBeforeOldTokenExpires() throws Exception {
         Path file = directory.resolve("token");
         String first = jwt("first", 3600), second = jwt("second", 3600);
         for (FileOidcTokenProvider provider : providers(file)) {
             Files.write(file, first.getBytes(StandardCharsets.UTF_8));
             assertEquals(first, provider.getOidcToken());
             Files.write(file, second.getBytes(StandardCharsets.UTF_8));
-            assertEquals(first, provider.getOidcToken());
+            assertEquals(second, provider.getOidcToken());
             assertEquals(file.toString(), provider.getOidcTokenFilePath());
         }
     }
@@ -58,6 +58,24 @@ class PlatformFileOidcTokenProviderTest {
         Files.write(bad, "invalid-jwt".getBytes(StandardCharsets.UTF_8));
         for (FileOidcTokenProvider provider : providers(bad)) {
             assertThrows(CredentialException.class, provider::getOidcToken);
+        }
+    }
+
+    @Test void removedOrMalformedFileAfterSuccessfulReadCannotSupplyThePreviousToken() throws Exception {
+        Path file = directory.resolve("replacement");
+        String first = jwt("first", 3600);
+        String replacement = jwt("replacement", 3600);
+        for (FileOidcTokenProvider provider : providers(file)) {
+            Files.write(file, first.getBytes(StandardCharsets.UTF_8));
+            assertEquals(first, provider.getOidcToken());
+            Files.delete(file);
+            assertEquals("InvalidOidcToken",
+                    assertThrows(CredentialException.class, provider::getOidcToken).getErrorCode());
+            Files.write(file, "partial".getBytes(StandardCharsets.UTF_8));
+            assertEquals("InvalidOidcToken",
+                    assertThrows(CredentialException.class, provider::getOidcToken).getErrorCode());
+            Files.write(file, replacement.getBytes(StandardCharsets.UTF_8));
+            assertEquals(replacement, provider.getOidcToken());
         }
     }
 
@@ -98,6 +116,14 @@ class PlatformFileOidcTokenProviderTest {
             assertFalse(failure.getMessage().contains(body));
             assertNull(failure.getCause());
         }
+    }
+
+    @Test void invalidPathIsACredentialErrorWithoutTheOriginalPath() {
+        FileOidcTokenProvider invalid = new FileOidcTokenProvider("sensitive-path" + (char) 0);
+        CredentialException error = assertThrows(CredentialException.class, invalid::getOidcToken);
+        assertEquals("InvalidOidcToken", error.getErrorCode());
+        assertFalse(error.toString().contains("sensitive-path"));
+        assertNull(error.getCause());
     }
 
     @Test void readAndParseFailuresHaveSafeDistinctDiagnosticsWithoutRawCauses() throws Exception {

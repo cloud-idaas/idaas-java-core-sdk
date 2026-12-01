@@ -1,10 +1,17 @@
 package com.cloud_idaas.core.config;
 
+import com.cloud_idaas.core.cache.StaleValueBehavior;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.BeforeEach;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.ObjectInputStream;
+import java.io.ObjectOutputStream;
+import java.io.ObjectStreamClass;
 import java.io.Serializable;
+import java.util.Base64;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -20,12 +27,83 @@ class IDaaSClientConfigTest {
         config = new IDaaSClientConfig();
     }
 
+    @Test
+    void stalePolicyDefaultsToLenientAndCopiesStrictOverride() {
+        assertEquals(StaleValueBehavior.LENIENT, config.getStaleValueBehavior());
+        config.setStaleValueBehavior(StaleValueBehavior.STRICT);
+        IDaaSClientConfig copy = new IDaaSClientConfig();
+        copy.assign(config);
+        assertEquals(StaleValueBehavior.STRICT, copy.getStaleValueBehavior());
+    }
+
+    @Test
+    void deserializedConfigPreservesExplicitPolicyIncludingNull() throws Exception {
+        // The 0.0.8 reader still resolves unknown object fields and cannot load the new LENIENT enum constant.
+        assertEquals(String.class, ObjectStreamClass.lookup(IDaaSClientConfig.class).getField("staleValueBehavior").getType());
+        for (StaleValueBehavior policy : new StaleValueBehavior[]{null, StaleValueBehavior.LENIENT,
+                StaleValueBehavior.ALLOW, StaleValueBehavior.STRICT}) {
+            config.setStaleValueBehavior(policy);
+            ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+            try (ObjectOutputStream output = new ObjectOutputStream(bytes)) {
+                output.writeObject(config);
+            }
+            try (ObjectInputStream input = new ObjectInputStream(new ByteArrayInputStream(bytes.toByteArray()))) {
+                IDaaSClientConfig restored = (IDaaSClientConfig) input.readObject();
+                assertEquals(policy, restored.getStaleValueBehavior());
+            }
+        }
+    }
+
+    @Test
+    void jsonConfigRetainsEnumNamesAndRejectsUnknownPolicies() {
+        com.google.gson.Gson gson = new com.google.gson.Gson();
+        for (StaleValueBehavior policy : StaleValueBehavior.values()) {
+            config.setStaleValueBehavior(policy);
+            String json = gson.toJson(config);
+            assertEquals(policy.name(), com.google.gson.JsonParser.parseString(json)
+                    .getAsJsonObject().get("staleValueBehavior").getAsString());
+            assertEquals(policy, gson.fromJson(json, IDaaSClientConfig.class).getStaleValueBehavior());
+        }
+        assertNull(gson.fromJson("{\"staleValueBehavior\":\"BAD\"}", IDaaSClientConfig.class).getStaleValueBehavior());
+    }
+
+    @Test
+    void configSerializedBy008GetsLenientPolicy() throws Exception {
+        // ObjectOutputStream from the 0.0.8-beta JAR, with clientId "old-client" and its default scope.
+        String fixture = "rO0ABXNyAC1jb20uY2xvdWRfaWRhYXMuY29yZS5jb25maWcuSURhYVNDbGllbnRDb25maWcN5mdTMo53ZgIACkwA"
+                + "EmF1dGhuQ29uZmlndXJhdGlvbnQAQUxjb20vY2xvdWRfaWRhYXMvY29yZS9jb25maWcvSWRlbnRpdHlBdXRoZW50"
+                + "aWNhdGlvbkNvbmZpZ3VyYXRpb247TAAIY2xpZW50SWR0ABJMamF2YS9sYW5nL1N0cmluZztMABRkZXZlbG9wZXJB"
+                + "cGlFbmRwb2ludHEAfgACTAAbZGV2aWNlQXV0aG9yaXphdGlvbkVuZHBvaW50cQB+AAJMABFodHRwQ29uZmlndXJh"
+                + "dGlvbnQAL0xjb20vY2xvdWRfaWRhYXMvY29yZS9jb25maWcvSHR0cENvbmZpZ3VyYXRpb247TAAPaWRhYXNJbnN0"
+                + "YW5jZUlkcQB+AAJMAAZpc3N1ZXJxAH4AAkwAD29wZW5BcGlFbmRwb2ludHEAfgACTAAFc2NvcGVxAH4AAkwADX"
+                + "Rva2VuRW5kcG9pbnRxAH4AAnhwcHQACm9sZC1jbGllbnRwcHBwcHB0ABh1cm46Y2xvdWQ6aWRhYXM6cGFtfC5hbGxw";
+        try (ObjectInputStream input = new ObjectInputStream(new ByteArrayInputStream(Base64.getDecoder().decode(fixture)))) {
+            IDaaSClientConfig restored = (IDaaSClientConfig) input.readObject();
+            assertEquals(StaleValueBehavior.LENIENT, restored.getStaleValueBehavior());
+            assertEquals("old-client", restored.getClientId());
+            assertNull(restored.getHttpConfiguration(), "0.0.8 explicitly wrote null");
+            assertEquals("urn:cloud:idaas:pam|.all", restored.getScope());
+        }
+    }
+
+    @Test
+    void streamWithoutHttpFieldReceivesConstructorDefaults() throws Exception {
+        // Synthetic compatible Java stream descriptor containing only clientId and the class serialVersionUID.
+        String fixture = "rO0ABXNyAC1jb20uY2xvdWRfaWRhYXMuY29yZS5jb25maWcuSURhYVNDbGllbnRDb25maWcN5mdTMo53"
+                + "ZgIAAUwACGNsaWVudElkdAASTGphdmEvbGFuZy9TdHJpbmc7eHB0AA1sZWdhY3ktY2xpZW50";
+        try (ObjectInputStream input = new ObjectInputStream(new ByteArrayInputStream(Base64.getDecoder().decode(fixture)))) {
+            IDaaSClientConfig restored = (IDaaSClientConfig) input.readObject();
+            assertEquals("legacy-client", restored.getClientId());
+            assertEquals(new HttpConfiguration().getConnectTimeout(), restored.getHttpConfiguration().getConnectTimeout());
+        }
+    }
+
     // ==================== 默认值测试 ====================
 
     @Test
-    @DisplayName("默认值: scope 默认应为 'urn:cloud:idaas:pam|.all'")
+    @DisplayName("默认值: scope 必须显式设置")
     void defaultValue_Scope_ShouldBeDefault() {
-        assertEquals("urn:cloud:idaas:pam|.all", config.getScope());
+        assertNull(config.getScope());
     }
 
     @Test

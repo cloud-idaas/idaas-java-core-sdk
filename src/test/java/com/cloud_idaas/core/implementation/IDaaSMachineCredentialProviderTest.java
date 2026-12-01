@@ -290,11 +290,11 @@ class IDaaSMachineCredentialProviderTest {
     // ==================== 继承方法测试 ====================
 
     @Test
-    @DisplayName("继承方法: isAsyncCredentialUpdateEnabled 默认应为 false")
-    void isAsyncCredentialUpdateEnabled_DefaultShouldBeFalse() {
+    @DisplayName("普通机器凭据默认在后台预取")
+    void isAsyncCredentialUpdateEnabled_DefaultShouldBeTrue() {
         IDaaSMachineCredentialProvider provider = createBasicProvider();
 
-        assertFalse(provider.isAsyncCredentialUpdateEnabled());
+        assertTrue(provider.isAsyncCredentialUpdateEnabled());
     }
 
     @Test
