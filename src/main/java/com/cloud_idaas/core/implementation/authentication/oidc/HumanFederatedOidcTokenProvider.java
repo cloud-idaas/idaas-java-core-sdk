@@ -1,13 +1,14 @@
 package com.cloud_idaas.core.implementation.authentication.oidc;
 
 import com.cloud_idaas.core.cache.RefreshResult;
+import com.cloud_idaas.core.cache.StaleValueBehavior;
 import com.cloud_idaas.core.credential.IDaaSTokenResponse;
 import com.cloud_idaas.core.domain.DeviceCodeResponse;
 import com.cloud_idaas.core.domain.constants.ConfigPathConstants;
 import com.cloud_idaas.core.domain.constants.ErrorCode;
 import com.cloud_idaas.core.exception.CredentialException;
 import com.cloud_idaas.core.factory.IDaaSCredentialProviderFactory;
-import com.cloud_idaas.core.http.OAuth2TokenUtil;
+import com.cloud_idaas.core.http.OAuth2TokenClient;
 import com.cloud_idaas.core.implementation.AbstractRefreshedCredentialProvider;
 import com.cloud_idaas.core.provider.OidcTokenProvider;
 import com.cloud_idaas.core.util.*;
@@ -20,18 +21,16 @@ import java.net.URI;
 import java.net.URISyntaxException;
 import java.time.Clock;
 import java.time.Instant;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 public class HumanFederatedOidcTokenProvider extends AbstractRefreshedCredentialProvider<IDaaSTokenResponse> implements OidcTokenProvider {
-
-    private static final int MAX_WAIT_INTERVAL_SECONDS = 180;
 
     private final TokenAuthnMethod authnMethod = TokenAuthnMethod.NONE;
     private final String clientId;
     private final String scope = "openid offline_access";
     private final String tokenEndpoint;
     private final String deviceAuthorizationEndpoint;
+    private final OAuth2TokenClient tokens;
     private transient RefreshResult<IDaaSTokenResponse> refreshResult;
     private final AtomicBoolean firstStartup = new AtomicBoolean(true);
     private final String localHumanCachePath;
@@ -50,6 +49,7 @@ public class HumanFederatedOidcTokenProvider extends AbstractRefreshedCredential
         this.clientId = builder.clientId;
         this.tokenEndpoint = builder.tokenEndpoint;
         this.deviceAuthorizationEndpoint = builder.deviceAuthorizationEndpoint;
+        this.tokens = new OAuth2TokenClient(null, clock);
 
         String envPath = System.getenv(ConfigPathConstants.ENV_HUMAN_CREDENTIAL_CACHE_PATH_KEY);
         if (StringUtil.isNoneBlank(envPath)) {
@@ -94,16 +94,10 @@ public class HumanFederatedOidcTokenProvider extends AbstractRefreshedCredential
             }
             // Get token use device authorization
             IDaaSTokenResponse tokenResponse = getTokenWithDeviceAuthorization();
-            // staleTime: 4/5 of expiresIn, prefetchTime: 2/3 of expiresIn
-            Instant staleTime = Instant.ofEpochSecond(tokenResponse.getExpiresAt() - TimeUnit.SECONDS.toSeconds(tokenResponse.getExpiresIn() / 5));
-            Instant prefetchTime = Instant.ofEpochSecond(tokenResponse.getExpiresAt() - TimeUnit.SECONDS.toSeconds(tokenResponse.getExpiresIn() / 3));
             this.firstStartup.compareAndSet(true, false);
-            LOGGER.info("token authn time: {}", Clock.systemUTC().instant().toEpochMilli());
+            LOGGER.info("token authn time: {}", clock.millis());
             FileUtil.writeFile(this.localHumanCachePath, JSONUtil.toJSONString(tokenResponse));
-            refreshResult = RefreshResult.builder(tokenResponse)
-                    .staleTime(staleTime)
-                    .prefetchTime(prefetchTime)
-                    .build();
+            refreshResult = RefreshResult.forValidatedAccessToken(tokenResponse, clock.instant());
             return refreshResult;
         } else {
             // refresh token must saved by itself and the cache result supplier cannot be used,
@@ -111,15 +105,10 @@ public class HumanFederatedOidcTokenProvider extends AbstractRefreshedCredential
             final String refreshToken = refreshResult.getValue().getRefreshToken();
             IDaaSTokenResponse tokenResponse = refreshToken(refreshToken);
             preserveRefreshToken(tokenResponse, refreshToken);
-            Instant staleTime = Instant.ofEpochSecond(tokenResponse.getExpiresAt() - TimeUnit.SECONDS.toSeconds(tokenResponse.getExpiresIn() / 5));
-            Instant prefetchTime = Instant.ofEpochSecond(tokenResponse.getExpiresAt() - TimeUnit.SECONDS.toSeconds(tokenResponse.getExpiresIn() / 3));
-            LOGGER.info("token refresh time: {}", Clock.systemUTC().instant().toEpochMilli());
+            LOGGER.info("token refresh time: {}", clock.millis());
             // Every time refresh token, write to local cache
             FileUtil.writeFile(this.localHumanCachePath, JSONUtil.toJSONString(tokenResponse));
-            refreshResult = RefreshResult.builder(tokenResponse)
-                    .staleTime(staleTime)
-                    .prefetchTime(prefetchTime)
-                    .build();
+            refreshResult = RefreshResult.forValidatedAccessToken(tokenResponse, clock.instant());
             return refreshResult;
         }
     }
@@ -131,24 +120,18 @@ public class HumanFederatedOidcTokenProvider extends AbstractRefreshedCredential
             IDaaSTokenResponse localToken = JSONUtil.parseObject(localFileCachedResult, IDaaSTokenResponse.class);
             if (localToken != null) {
                 ValidatorUtil.validateLocalToken(localToken);
-                if (localToken.willSoonExpire()) {
+                Instant now = clock.instant();
+                if (localToken.getExpiresAt() <= now.getEpochSecond() || localToken.willSoonExpire(now)) {
                     final String refreshToken = localToken.getRefreshToken();
                     IDaaSTokenResponse tokenResponse = refreshToken(refreshToken);
                     preserveRefreshToken(tokenResponse, refreshToken);
-                    Instant staleTime = Instant.ofEpochSecond(tokenResponse.getExpiresAt() - TimeUnit.SECONDS.toSeconds(tokenResponse.getExpiresIn() / 5));
-                    Instant prefetchTime = Instant.ofEpochSecond(tokenResponse.getExpiresAt() - TimeUnit.SECONDS.toSeconds(tokenResponse.getExpiresIn() / 3));
-                    LOGGER.info("token refresh time: {}", Clock.systemUTC().instant().toString());
+                    LOGGER.info("token refresh time: {}", clock.millis());
                     FileUtil.writeFile(this.localHumanCachePath, JSONUtil.toJSONString(tokenResponse));
-                    refreshResult = RefreshResult.builder(tokenResponse)
-                            .staleTime(staleTime)
-                            .prefetchTime(prefetchTime)
-                            .build();
+                    refreshResult = RefreshResult.forValidatedAccessToken(tokenResponse, clock.instant());
                     return refreshResult;
                 } else {
-                    return RefreshResult.builder(localToken)
-                            .staleTime(Instant.ofEpochSecond(localToken.getExpiresAt() - TimeUnit.SECONDS.toSeconds(localToken.getExpiresIn() / 5)))
-                            .prefetchTime(Instant.ofEpochSecond(localToken.getExpiresAt() - TimeUnit.SECONDS.toSeconds(localToken.getExpiresIn() / 3)))
-                            .build();
+                    // Keep the persisted absolute expiry across restarts.
+                    return RefreshResult.forValidatedAccessToken(IDaaSTokenResponse.validatePersistedAccessToken(localToken, clock), now);
                 }
             }
         } catch (Exception e) {
@@ -166,7 +149,7 @@ public class HumanFederatedOidcTokenProvider extends AbstractRefreshedCredential
         if (StringUtil.isEmpty(refreshToken)) {
             throw new CredentialException(ErrorCode.REFRESH_TOKEN_EMPTY.getCode(), "refresh token is empty");
         }
-        return OAuth2TokenUtil.refreshToken(clientId, refreshToken, tokenEndpoint);
+        return tokens.refreshToken(clientId, refreshToken, tokenEndpoint);
     }
 
     private static void preserveRefreshToken(IDaaSTokenResponse response, String previousRefreshToken) {
@@ -177,37 +160,28 @@ public class HumanFederatedOidcTokenProvider extends AbstractRefreshedCredential
     }
 
     private IDaaSTokenResponse getTokenWithDeviceAuthorization() {
-        final DeviceCodeResponse deviceCodeResponse;
-        deviceCodeResponse = OAuth2TokenUtil.getDeviceCode(clientId, scope, this.deviceAuthorizationEndpoint);
-
         try {
-            // Print relevant information first, then help the user open manually
-            LOGGER.info("Open the verification URL in your browser: {}", deviceCodeResponse.getVerificationUriComplete());
-            BrowserUtil.open(new URI(deviceCodeResponse.getVerificationUriComplete()));
-
-        } catch (IOException | URISyntaxException e) {
-            LOGGER.error("Open browser failed: {}, Please open the verification URL in your browser: {}", e.getMessage(), deviceCodeResponse.getVerificationUriComplete());
-        }
-
-        try {
-            final long pollInterval = (deviceCodeResponse.getInterval() == null ? 5 : deviceCodeResponse.getInterval());
-            IDaaSTokenResponse token;
-            for (int i = 0; ; i++) {
-                Thread.sleep(TimeUnit.SECONDS.toMillis(pollInterval));
-                token = OAuth2TokenUtil.getTokenByDeviceCode(this.clientId, deviceCodeResponse.getDeviceCode(), this.tokenEndpoint);
-                if (token != null) {
-                    break;
-                }
-                if (i >= MAX_WAIT_INTERVAL_SECONDS / pollInterval) {
-                    LOGGER.error("waiting for token timeout.");
-                    break;
-                }
-            }
-            return token;
+            return tokens.authorizeDevice(clientId, scope, deviceAuthorizationEndpoint,
+                    tokenEndpoint, this::displayDevicePrompt);
         } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
             throw new UncheckedInterruptedException(e);
         }
+    }
 
+    private void displayDevicePrompt(DeviceCodeResponse deviceCodeResponse) {
+        String verificationUrl = deviceCodeResponse.getVerificationUriComplete();
+        if (verificationUrl == null) {
+            verificationUrl = deviceCodeResponse.getVerificationUri();
+            LOGGER.info("Enter the displayed user code {} at {}", deviceCodeResponse.getUserCode(), verificationUrl);
+        } else {
+            LOGGER.info("Open the verification URL in your browser: {}", verificationUrl);
+        }
+        try {
+            BrowserUtil.open(new URI(verificationUrl));
+        } catch (IOException | URISyntaxException | UnsupportedOperationException | SecurityException e) {
+            LOGGER.warn("Open the verification URL manually: {}", verificationUrl);
+        }
     }
 
     public static final class IDaaSHumanOIDCTokenProviderBuilder
@@ -216,7 +190,10 @@ public class HumanFederatedOidcTokenProvider extends AbstractRefreshedCredential
         private String tokenEndpoint;
         private String deviceAuthorizationEndpoint;
 
-        private IDaaSHumanOIDCTokenProviderBuilder() {}
+        private IDaaSHumanOIDCTokenProviderBuilder() {
+            asyncCredentialUpdateEnabled(true);
+            staleValueBehavior(StaleValueBehavior.LENIENT);
+        }
 
         private static IDaaSHumanOIDCTokenProviderBuilder anIDaaSHumanOIDCTokenProvider() {return new IDaaSHumanOIDCTokenProviderBuilder();}
 
@@ -233,6 +210,10 @@ public class HumanFederatedOidcTokenProvider extends AbstractRefreshedCredential
         public IDaaSHumanOIDCTokenProviderBuilder deviceAuthorizationEndpoint(String deviceAuthorizationEndpoint) {
             this.deviceAuthorizationEndpoint = deviceAuthorizationEndpoint;
             return this;
+        }
+
+        public IDaaSHumanOIDCTokenProviderBuilder clock(Clock value) {
+            return withClock(value);
         }
 
         public HumanFederatedOidcTokenProvider build() {

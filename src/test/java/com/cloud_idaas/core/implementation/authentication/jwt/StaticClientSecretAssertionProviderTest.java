@@ -13,6 +13,29 @@ import static org.junit.jupiter.api.Assertions.*;
  */
 class StaticClientSecretAssertionProviderTest {
 
+    @Test
+    void missingOrBlankSecretIsACredentialError() {
+        for (String secret : new String[]{null, "", "   "}) {
+            StaticClientSecretAssertionProvider provider = new StaticClientSecretAssertionProvider(() -> secret);
+            assertEquals("MissingClientSecret", assertThrows(CredentialException.class, provider::getClientAssertion).getErrorCode());
+        }
+    }
+
+    @Test
+    void hs256MinimumIsMeasuredInUtf8BytesAndErrorsDoNotIncludeTheSecret() {
+        String key = String.join("", java.util.Collections.nCopies(10, "密")) + "a";
+        StaticClientSecretAssertionProvider tooShort = new StaticClientSecretAssertionProvider(() -> key);
+        CredentialException error = assertThrows(CredentialException.class, tooShort::getClientAssertion);
+        assertEquals("ClientAssertionSigningFailed", error.getErrorCode());
+        assertTrue(error.getMessage().contains("32 UTF-8 bytes"));
+        assertFalse(error.getMessage().contains(key));
+        assertNull(error.getCause());
+        StaticClientSecretAssertionProvider sufficient = new StaticClientSecretAssertionProvider(() -> key + "b");
+        sufficient.setClientId(TEST_CLIENT_ID);
+        sufficient.setTokenEndpoint(TEST_TOKEN_ENDPOINT);
+        assertEquals(3, sufficient.getClientAssertion().split("\\.").length);
+    }
+
     private static final String TEST_CLIENT_SECRET = "a-very-long-test-client-secret-key";
     private static final String TEST_CLIENT_ID = "test-client-id";
     private static final String TEST_TOKEN_ENDPOINT = "https://example.com/token";

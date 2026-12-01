@@ -1,5 +1,6 @@
 package com.cloud_idaas.core.credential;
 
+import com.cloud_idaas.core.cache.RefreshResult;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.BeforeEach;
@@ -20,7 +21,80 @@ class IDaaSTokenResponseTest {
         response = new IDaaSTokenResponse();
     }
 
+    @Test
+    void onlyPluginResultsDefaultBlankTypesToBearer() {
+        java.time.Instant now = java.time.Instant.ofEpochSecond(1000);
+        java.time.Clock clock = java.time.Clock.fixed(now, java.time.ZoneOffset.UTC);
+        response.setAccessToken("fixture");
+        response.setExpiresIn(60);
+        for (String type : new String[]{null, "", "  "}) {
+            response.setTokenType(type);
+            assertEquals("Bearer", IDaaSTokenResponse.validatePluginAccessToken(response, now, clock).getTokenType());
+            assertEquals(type, response.getTokenType());
+            assertThrows(com.cloud_idaas.core.exception.CredentialException.class,
+                    () -> IDaaSTokenResponse.validateAccessToken(response, now, clock));
+        }
+    }
+
+    @Test
+    void exchangeWithoutLifetimeDoesNotSignalImminentExpiry() {
+        java.time.Instant now = java.time.Instant.ofEpochSecond(1000);
+        java.time.Clock clock = java.time.Clock.fixed(now, java.time.ZoneOffset.UTC);
+        response.setAccessToken("fixture");
+        response.setTokenType("N_A");
+        response.setIssuedTokenType(com.cloud_idaas.core.domain.constants.OAuth2Constants.AGI_ACTOR_TOKEN_TYPE);
+        assertFalse(IDaaSTokenResponse.validateExchange(response, now, clock).willSoonExpire(now));
+    }
+
+    @Test
+    void absoluteOnlyTokenRetainsItsDeadlineAndUsesTheRemainingTimeForCacheRefresh() {
+        java.time.Instant now = java.time.Instant.ofEpochSecond(1000);
+        response.setAccessToken("fixture");
+        response.setTokenType("Bearer");
+        response.setExpiresAt(1015);
+        IDaaSTokenResponse restored = IDaaSTokenResponse.validatePersistedAccessToken(response,
+                java.time.Clock.fixed(now, java.time.ZoneOffset.UTC));
+        assertEquals(0, restored.getExpiresIn());
+        assertFalse(restored.willSoonExpire(now.plusSeconds(14)));
+        assertTrue(restored.willSoonExpire(now.plusSeconds(15)));
+        assertTrue(restored.willSoonExpire(now.plusSeconds(16)));
+        RefreshResult<IDaaSTokenResponse> result = RefreshResult.forValidatedAccessToken(restored, now);
+        assertEquals(now.plusSeconds(10), result.getPrefetchTime());
+        assertEquals(now.plusSeconds(12), result.getStaleTime());
+        assertEquals(1015, result.getValue().getExpiresAt());
+    }
+
     // ==================== 默认值测试 ====================
+
+    @Test
+    void oldPluginAndPersistedAccessTokensOnlyAcceptAnAuthoritativeFutureLifetime() {
+        java.time.Instant now = java.time.Instant.ofEpochSecond(1000);
+        java.time.Clock clock = java.time.Clock.fixed(now, java.time.ZoneOffset.UTC);
+        IDaaSTokenResponse token = new IDaaSTokenResponse();
+        token.setAccessToken("local-fixture");
+        token.setTokenType("Bearer");
+        token.setExpiresAt(1010);
+        IDaaSTokenResponse plugin = IDaaSTokenResponse.validatePluginAccessToken(token, now, clock);
+        assertEquals(1010, plugin.getExpiresAt());
+        assertEquals(0, plugin.getExpiresIn());
+        assertNotSame(token, plugin);
+        assertEquals(1010, IDaaSTokenResponse.validatePersistedAccessToken(token, clock).getExpiresAt());
+        assertThrows(com.cloud_idaas.core.exception.CredentialException.class,
+                () -> IDaaSTokenResponse.validateAccessToken(token, now, clock));
+        for (long deadline : new long[]{0, -1, 999, 1000, Long.MAX_VALUE}) {
+            token.setExpiresAt(deadline);
+            assertThrows(com.cloud_idaas.core.exception.CredentialException.class,
+                    () -> IDaaSTokenResponse.validatePluginAccessToken(token, now, clock));
+            assertThrows(com.cloud_idaas.core.exception.CredentialException.class,
+                    () -> IDaaSTokenResponse.validatePersistedAccessToken(token, clock));
+        }
+        token.setExpiresAt(1020);
+        token.setExpiresIn(-5);
+        assertThrows(com.cloud_idaas.core.exception.CredentialException.class,
+                () -> IDaaSTokenResponse.validatePluginAccessToken(token, now, clock));
+        token.setExpiresIn(10);
+        assertEquals(1010, IDaaSTokenResponse.validatePluginAccessToken(token, now, clock).getExpiresAt());
+    }
 
     @Test
     @DisplayName("默认值: 所有对象字段默认应为 null")

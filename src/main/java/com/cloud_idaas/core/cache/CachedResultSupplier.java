@@ -1,15 +1,16 @@
 package com.cloud_idaas.core.cache;
 
 import com.cloud_idaas.core.cache.strategy.OneCallerBlocksPrefetchStrategy;
+import com.cloud_idaas.core.credential.IDaaSTokenResponse;
 import com.cloud_idaas.core.exception.CacheException;
 import com.cloud_idaas.core.exception.ConcurrentOperationException;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
+import com.cloud_idaas.core.internal.RefreshWarning;
 
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
-import java.util.Random;
+import java.util.Objects;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Supplier;
@@ -24,9 +25,6 @@ public class CachedResultSupplier<T> implements Supplier<T> {
 
     // Default maximum blocking refresh wait time
     private static final Duration BLOCKING_REFRESH_MAX_WAIT = Duration.ofSeconds(5);
-
-    // Jitter random number generator
-    private static final Random JITTER = new Random();
 
     private static final Duration JITTER_START = Duration.ofMinutes(5);
 
@@ -53,7 +51,11 @@ public class CachedResultSupplier<T> implements Supplier<T> {
     // Stale value behavior strategy
     private final StaleValueBehavior staleValueBehavior;
 
-    private static final Logger LOGGER = LoggerFactory.getLogger(CachedResultSupplier.class);
+    private static final String REFRESH_TIMEOUT = "RefreshTimeout";
+    private static final RefreshWarning WAIT_TIMEOUT_WARNING = RefreshWarning.forClass(CachedResultSupplier.class,
+            "Timed out waiting for credential refresh, reusing cached value");
+    private static final RefreshWarning FALLBACK_WARNING = RefreshWarning.forClass(CachedResultSupplier.class,
+            "Credential refresh failed, reusing cached value");
 
     /**
      * Private constructor, can only create instance via Builder
@@ -69,6 +71,8 @@ public class CachedResultSupplier<T> implements Supplier<T> {
      * Get cached value
      *
      * @return The cached value
+     * @throws ConcurrentOperationException if the first refresh is still in progress after the wait times out
+     * @throws CacheException if an existing value cannot be reused after a refresh failure or timeout
      */
     @Override
     public T get() {
@@ -93,19 +97,26 @@ public class CachedResultSupplier<T> implements Supplier<T> {
                 } catch (CacheException e) {
                     // Prefetch is opportunistic. Recheck after IO, including any concurrent replacement.
                     RefreshResult<T> current = cachedValue;
-                    if (cacheIsStale(current) || (current.getExpiresAt() != null
-                            && !clock.instant().isBefore(current.getExpiresAt()))) {
+                    if (cacheIsStale(current)) {
                         throw e;
+                    }
+                    if (e.getClass() == CacheException.class && REFRESH_TIMEOUT.equals(e.getErrorCode())) {
+                        WAIT_TIMEOUT_WARNING.report(e);
+                    } else {
+                        FALLBACK_WARNING.report(e);
                     }
                 }
             });
             localCachedValue = cachedValue;
         }
 
-        // Synchronous prefetch can consume the remaining token lifetime.
-        if (staleValueBehavior == StaleValueBehavior.STRICT && localCachedValue.getExpiresAt() != null
-                && !clock.instant().isBefore(localCachedValue.getExpiresAt())) {
-            throw new CacheException(new IllegalStateException("Credential is expired"));
+        // A prefetch or concurrent reader may publish a replacement while we check the old deadline.
+        while (isExpired(localCachedValue)) {
+            RefreshResult<T> current = cachedValue;
+            if (current == localCachedValue) {
+                throw new CacheException(new IllegalStateException("Credential is expired"));
+            }
+            localCachedValue = current;
         }
 
         return localCachedValue.getValue();
@@ -121,7 +132,12 @@ public class CachedResultSupplier<T> implements Supplier<T> {
         if (refreshResult == null) {
             return true;
         }
-        return !clock.instant().isBefore(refreshResult.getStaleTime());
+        return isExpired(refreshResult) || (refreshResult.getStaleTime() != null
+                && !clock.instant().isBefore(refreshResult.getStaleTime()));
+    }
+
+    private boolean isExpired(RefreshResult<T> result) {
+        return result.getExpiresAt() != null && !clock.instant().isBefore(result.getExpiresAt());
     }
 
     /**
@@ -135,23 +151,34 @@ public class CachedResultSupplier<T> implements Supplier<T> {
             return false;
         }
         Instant prefetchTime = refreshResult.getPrefetchTime();
-        return prefetchTime != null && clock.instant().isAfter(prefetchTime);
+        return prefetchTime != null && !clock.instant().isBefore(prefetchTime);
     }
 
     /**
      * Refresh cache
      */
     private void refreshCache(RefreshResult<T> observedValue) {
-        boolean lockAcquired = false;
+        boolean lockAcquired;
         try {
-            // Try to acquire the lock, waiting up to specified time
             lockAcquired = refreshLock.tryLock(BLOCKING_REFRESH_MAX_WAIT.toMillis(), TimeUnit.MILLISECONDS);
-            if (!lockAcquired) {
-                // Failed to acquire lock due to timeout, just return current value
-                LOGGER.error("Failed to acquire refresh lock");
-                return;
+        } catch (InterruptedException e) {
+            handleFetchFailure(e);
+            return;
+        }
+        if (!lockAcquired) {
+            ConcurrentOperationException timeout =
+                    new ConcurrentOperationException(REFRESH_TIMEOUT, "Timed out waiting for credential refresh");
+            RefreshResult<T> current = cachedValue;
+            // A cold caller has no result to fall back to. Preserve the original concurrency exception type.
+            if (current == null) throw timeout;
+            if (!mayReuseAfterFailure(current)) {
+                throw new CacheException(timeout.getErrorCode(), timeout.getErrorMessage(), timeout);
             }
+            WAIT_TIMEOUT_WARNING.report(timeout);
+            return;
+        }
 
+        try {
             // Coalesce callers that observed the same value, but never skip a stale refresh.
             if (cachedValue != observedValue && !cacheIsStale(cachedValue)) {
                 return;
@@ -168,12 +195,9 @@ public class CachedResultSupplier<T> implements Supplier<T> {
             // Apply jitter
             handleFetchedSuccess(refreshedValue, fetchStartedAt);
         } catch (Exception e) {
-            // Handle refresh failure
             handleFetchFailure(e);
         } finally {
-            if (lockAcquired) {
-                refreshLock.unlock();
-            }
+            refreshLock.unlock();
         }
     }
 
@@ -188,9 +212,8 @@ public class CachedResultSupplier<T> implements Supplier<T> {
         Instant staleTime = refreshedValue.getStaleTime();
         Instant prefetchTime = refreshedValue.getPrefetchTime();
         Instant expiry = refreshedValue.getExpiresAt();
-        if (refreshedValue.getValue() instanceof com.cloud_idaas.core.credential.IDaaSTokenResponse) {
-            com.cloud_idaas.core.credential.IDaaSTokenResponse token =
-                    (com.cloud_idaas.core.credential.IDaaSTokenResponse) refreshedValue.getValue();
+        if (!refreshedValue.hasResolvedTokenLifetime() && refreshedValue.getValue() instanceof IDaaSTokenResponse) {
+            IDaaSTokenResponse token = (IDaaSTokenResponse) refreshedValue.getValue();
             if (token.getExpiresAt() > 0) {
                 expiry = earlier(expiry, Instant.ofEpochSecond(token.getExpiresAt()));
             }
@@ -199,27 +222,21 @@ public class CachedResultSupplier<T> implements Supplier<T> {
             }
         }
 
-        // Reject an unusable STRICT result before replacing either cache publication field.
-        // Prefetch callers can then retain a still-valid old value through the failure path.
-        if (staleValueBehavior == StaleValueBehavior.STRICT
-                && expiry != null && !clock.instant().isBefore(expiry)) {
-            throw new IllegalStateException("Fetched credential is expired");
-        }
-
-        if (staleTime != null) {
-            staleTime = jitterTime(staleTime);
-        }
-
-        if (prefetchTime != null) {
-            prefetchTime = jitterTime(prefetchTime);
-        }
         if (expiry != null) {
-            if (staleTime == null || staleTime.isAfter(expiry)) {
-                staleTime = expiry;
+            Instant now = clock.instant();
+            if (!now.isBefore(expiry)) {
+                throw new IllegalStateException("Fetched credential is expired");
             }
-            if (prefetchTime != null && prefetchTime.isAfter(staleTime)) {
-                prefetchTime = staleTime;
+            if (staleTime == null && prefetchTime == null) {
+                Duration remaining = Duration.between(now, expiry);
+                staleTime = RefreshResult.defaultStaleTime(now, remaining);
+                prefetchTime = RefreshResult.defaultPrefetchTime(now, remaining);
             }
+        }
+
+        staleTime = staleTime == null ? expiry : jitterTime(staleTime, expiry);
+        if (prefetchTime != null) {
+            prefetchTime = jitterTime(prefetchTime, staleTime);
         }
 
         // Update cached value
@@ -238,15 +255,15 @@ public class CachedResultSupplier<T> implements Supplier<T> {
      * @param exception Exception
      */
     private void handleFetchFailure(Exception exception) {
-        switch (staleValueBehavior) {
-            case STRICT:
-                throw new CacheException(exception);
-            case ALLOW:
-                LOGGER.info("Failed to refresh cache, using the old value");
-            default:
-                LOGGER.info("Failed to refresh cache, using the old value");
-                break;
-        }
+        // The calling thread owns cancellation even when its refresh policy allows fallback.
+        if (exception instanceof InterruptedException) Thread.currentThread().interrupt();
+        if (!mayReuseAfterFailure(cachedValue)) throw new CacheException(exception);
+        FALLBACK_WARNING.report(exception);
+    }
+
+    private boolean mayReuseAfterFailure(RefreshResult<T> current) {
+        return staleValueBehavior != StaleValueBehavior.STRICT && current != null && !isExpired(current)
+                && (staleValueBehavior != StaleValueBehavior.LENIENT || current.getExpiresAt() != null);
     }
 
     /**
@@ -255,14 +272,21 @@ public class CachedResultSupplier<T> implements Supplier<T> {
      * @param time       Original time
      * @return Time with added jitter
      */
-    private Instant jitterTime(Instant time) {
-        long jitterMills = JITTER_RANGE.toMillis();
-        if (jitterMills <= 0) {
-            return time;
+    private Instant jitterTime(Instant time, Instant nextPhase) {
+        ThreadLocalRandom random = ThreadLocalRandom.current();
+        Duration delay = JITTER_START.plusMillis(random.nextLong(JITTER_RANGE.toMillis()));
+        if (nextPhase != null) {
+            if (!time.isBefore(nextPhase)) {
+                return nextPhase;
+            }
+            // Always reserve at least half of the following phase, even for subsecond lifetimes.
+            Duration maximum = Duration.between(time, nextPhase).dividedBy(2);
+            if (delay.compareTo(maximum) > 0) {
+                long nanos = maximum.toNanos(); // maximum is smaller than the ten-minute delay
+                delay = Duration.ofNanos(random.nextLong(nanos + 1));
+            }
         }
-
-        long jitterAmount = Math.abs(JITTER.nextLong() % jitterMills);
-        return time.plus(JITTER_START).plusMillis(jitterAmount);
+        return time.plus(delay);
     }
 
     /**
@@ -274,6 +298,7 @@ public class CachedResultSupplier<T> implements Supplier<T> {
         private final Supplier<RefreshResult<T>> valueSupplier;
         private PrefetchStrategy prefetchStrategy = new OneCallerBlocksPrefetchStrategy();
         private Clock clock = Clock.systemUTC();
+        // Credential providers supply their own policy; generic legacy values may have no expiry.
         private StaleValueBehavior staleValueBehavior = StaleValueBehavior.ALLOW;
 
         /**
@@ -292,7 +317,7 @@ public class CachedResultSupplier<T> implements Supplier<T> {
          * @return Builder instance
          */
         public Builder<T> staleValueBehavior(StaleValueBehavior staleValueBehavior) {
-            this.staleValueBehavior = staleValueBehavior;
+            this.staleValueBehavior = Objects.requireNonNull(staleValueBehavior, "staleValueBehavior");
             return this;
         }
 

@@ -2,6 +2,7 @@ package com.cloud_idaas.core.cache;
 
 import com.cloud_idaas.core.credential.IDaaSTokenResponse;
 import com.cloud_idaas.core.exception.CacheException;
+import com.cloud_idaas.core.exception.ConcurrentOperationException;
 import org.junit.jupiter.api.Test;
 
 import java.time.Clock;
@@ -15,6 +16,129 @@ import static org.junit.jupiter.api.Assertions.*;
 /** Regression coverage for hard token expiry without opt-in capability extensions. */
 class TokenExpiryRegressionTest {
     private static final Instant START = Instant.parse("2026-11-12T00:00:00Z");
+
+    @Test void staleRefreshFailureOnlyFallsBackBeforeKnownExpiryInLenientMode() {
+        for (StaleValueBehavior policy : new StaleValueBehavior[]{StaleValueBehavior.LENIENT, StaleValueBehavior.STRICT}) {
+            MutableClock clock = new MutableClock();
+            AtomicInteger calls = new AtomicInteger();
+            CachedResultSupplier<String> cache = new CachedResultSupplier.Builder<>(() -> {
+                if (calls.incrementAndGet() > 1) throw new IllegalStateException("refresh failed");
+                return RefreshResult.builder("old").staleTime(START.minusSeconds(1000))
+                        .expiresAt(START.plusSeconds(1)).build();
+            }).staleValueBehavior(policy).clock(clock).build();
+            assertEquals("old", cache.get());
+            if (policy == StaleValueBehavior.LENIENT) {
+                assertEquals("old", cache.get());
+            } else {
+                assertThrows(CacheException.class, cache::get);
+            }
+            clock.now = START.plusSeconds(1);
+            assertThrows(CacheException.class, cache::get);
+            assertEquals(3, calls.get());
+        }
+    }
+
+    @Test void explicitLenientRequiresAnExpiryBeforeFallingBack() {
+        MutableClock clock = new MutableClock();
+        AtomicInteger calls = new AtomicInteger();
+        CachedResultSupplier<String> cache = new CachedResultSupplier.Builder<>(() -> {
+            if (calls.incrementAndGet() > 1) throw new IllegalStateException("refresh failed");
+            return RefreshResult.builder("unbounded").staleTime(START.minusSeconds(1000)).build();
+        }).staleValueBehavior(StaleValueBehavior.LENIENT).clock(clock).build();
+        assertEquals("unbounded", cache.get());
+        assertThrows(CacheException.class, cache::get);
+    }
+
+    @Test void genericDefaultKeepsLegacyValuesWithoutExpiryOnRefreshFailure() {
+        MutableClock clock = new MutableClock();
+        AtomicInteger calls = new AtomicInteger();
+        CachedResultSupplier<String> cache = new CachedResultSupplier.Builder<>(() -> {
+            if (calls.incrementAndGet() > 1) throw new IllegalStateException("refresh failed");
+            return new RefreshResult<>("legacy", START.minusSeconds(1000), null);
+        }).clock(clock).build();
+        assertEquals("legacy", cache.get());
+        assertEquals("legacy", cache.get());
+        assertEquals(2, calls.get());
+    }
+
+    @Test void shortTokenRetainsPrefetchAndBlockingWindowsEvenBelowOneSecond() {
+        for (long lifetimeNanos : new long[]{300_000_000_000L, 600_000_000L}) {
+            MutableClock clock = new MutableClock();
+            AtomicInteger calls = new AtomicInteger();
+            AtomicInteger queued = new AtomicInteger();
+            CachedResultSupplier<String> cache = new CachedResultSupplier.Builder<>(() ->
+                    RefreshResult.builder("response-" + calls.incrementAndGet())
+                            .prefetchTime(START.plusNanos(lifetimeNanos * 2 / 3))
+                            .staleTime(START.plusNanos(lifetimeNanos * 4 / 5))
+                            .expiresAt(START.plusNanos(lifetimeNanos)).build())
+                    .prefetchStrategy(updater -> queued.incrementAndGet()).clock(clock).build();
+            assertEquals("response-1", cache.get());
+            clock.now = START.plusNanos(lifetimeNanos * 79 / 100);
+            assertEquals("response-1", cache.get());
+            assertEquals(1, queued.get());
+            clock.now = START.plusNanos(lifetimeNanos * 91 / 100);
+            assertEquals("response-2", cache.get());
+            clock.now = START.plusNanos(lifetimeNanos);
+            assertThrows(CacheException.class, cache::get);
+        }
+    }
+
+    @Test void hardExpiryAloneSchedulesPrefetchAndBlockingRefreshFromRemainingLifetime() {
+        for (long lifetimeMillis : new long[]{300_000, 600}) {
+            MutableClock clock = new MutableClock();
+            AtomicInteger calls = new AtomicInteger();
+            AtomicInteger prefetches = new AtomicInteger();
+            Instant received = START.plusSeconds(30);
+            Instant deadline = received.plusMillis(lifetimeMillis);
+            CachedResultSupplier<String> cache = new CachedResultSupplier.Builder<>(() -> {
+                if (calls.incrementAndGet() != 1) throw new IllegalStateException("source unavailable");
+                clock.now = received;
+                return RefreshResult.builder("old").expiresAt(deadline).build();
+            }).clock(clock).prefetchStrategy(update -> prefetches.incrementAndGet())
+                    .staleValueBehavior(StaleValueBehavior.LENIENT).build();
+
+            assertEquals("old", cache.get());
+            assertEquals(0, prefetches.get());
+            clock.now = received.plusMillis(lifetimeMillis * 79 / 100);
+            assertEquals("old", cache.get());
+            assertEquals(1, prefetches.get());
+            assertEquals(1, calls.get());
+            clock.now = received.plusMillis(lifetimeMillis * 91 / 100);
+            assertEquals("old", cache.get());
+            assertEquals(2, calls.get());
+            clock.now = deadline;
+            assertThrows(CacheException.class, cache::get);
+            assertEquals(3, calls.get());
+        }
+    }
+
+    @Test void explicitBlockingTimeDoesNotEnableAutomaticPrefetch() {
+        MutableClock clock = new MutableClock();
+        AtomicInteger calls = new AtomicInteger();
+        CachedResultSupplier<String> cache = new CachedResultSupplier.Builder<>(() ->
+                RefreshResult.builder("value-" + calls.incrementAndGet())
+                        .staleTime(START.plusSeconds(59)).expiresAt(START.plusSeconds(60)).build())
+                .clock(clock).prefetchStrategy(update -> fail("prefetch was not configured")).build();
+        assertEquals("value-1", cache.get());
+        clock.now = START.plusSeconds(58);
+        assertEquals("value-1", cache.get());
+        assertEquals(1, calls.get());
+    }
+
+    @Test void humanConsentBeforeTokenIssuanceDoesNotConsumeTheIssuedLifetime() {
+        MutableClock clock = new MutableClock();
+        Instant issuedAt = Instant.now();
+        clock.now = issuedAt.minusSeconds(120);
+        CachedResultSupplier<IDaaSTokenResponse> cache = new CachedResultSupplier.Builder<>(() -> {
+            clock.now = issuedAt;
+            IDaaSTokenResponse token = new IDaaSTokenResponse();
+            token.setAccessToken("after-consent");
+            token.setTokenType("Bearer");
+            token.setExpiresIn(60);
+            return RefreshResult.forValidatedAccessToken(IDaaSTokenResponse.validateAccessToken(token, issuedAt));
+        }).clock(clock).build();
+        assertEquals("after-consent", cache.get().getAccessToken());
+    }
 
     @Test void expiredSuccessfulPrefetchDoesNotReplaceValidValueAndCanRetry() {
         MutableClock clock = new MutableClock();
@@ -136,7 +260,7 @@ class TokenExpiryRegressionTest {
         assertThrows(CacheException.class, cache::get);
     }
 
-    @Test void legacyAllowModeRemainsAvailableForDirectSupplierUsers() {
+    @Test void legacyAllowModeAlsoHonorsKnownHardExpiry() {
         MutableClock clock = new MutableClock();
         AtomicInteger calls = new AtomicInteger();
         IDaaSTokenResponse first = token("first", 1);
@@ -146,7 +270,7 @@ class TokenExpiryRegressionTest {
         }).clock(clock).staleValueBehavior(StaleValueBehavior.ALLOW).build();
         assertSame(first, cache.get());
         clock.now = START.plusSeconds(2);
-        assertSame(first, cache.get());
+        assertThrows(CacheException.class, cache::get);
         assertEquals(2, calls.get());
     }
 
@@ -185,6 +309,9 @@ class TokenExpiryRegressionTest {
             java.util.concurrent.ExecutionException failure = assertThrows(java.util.concurrent.ExecutionException.class,
                     () -> call.get(8, java.util.concurrent.TimeUnit.SECONDS));
             assertTrue(failure.getCause() instanceof CacheException);
+            CacheException timeout = (CacheException) failure.getCause();
+            assertEquals("RefreshTimeout", timeout.getErrorCode());
+            assertTrue(timeout.getCause() instanceof ConcurrentOperationException);
         } finally {
             lock.unlock(); executor.shutdownNow();
         }

@@ -46,11 +46,12 @@ class RequestUtilTest {
     @Test
     @DisplayName("getUTCDate: 无效的日期格式应抛出异常")
     void getUTCDate_WithInvalidFormat_ShouldThrowException() {
-        String invalidDate = "invalid-date";
-
-        assertThrows(CredentialException.class, () ->
-                RequestUtil.getUTCDate(invalidDate)
-        );
+        for (String invalidDate : new String[]{"sample-private-marker", "2026-12-01T00:00:00Z-marker", java.time.Instant.MAX.toString(), null}) {
+            CredentialException error = assertThrows(CredentialException.class, () -> RequestUtil.getUTCDate(invalidDate));
+            assertEquals("InvalidExpiration", error.getErrorCode());
+            assertNull(error.getCause());
+            assertFalse(error.getMessage().contains("marker"));
+        }
     }
 
     // ==================== getUniqueNonce 测试 ====================

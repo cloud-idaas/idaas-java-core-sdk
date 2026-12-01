@@ -38,6 +38,11 @@ public enum ErrorCode {
     CONNECT_TIMEOUT_NOT_VALID("ConnectTimeoutNotValid"),
 
     READ_TIMEOUT_NOT_VALID("ReadTimeoutNotValid"),
+    INVALID_USER_AGENT("InvalidUserAgent"),
+    UNSAFE_TLS_CONFIGURATION("UnsafeTlsConfiguration"),
+    CONFLICTING_TLS_CONFIGURATION("ConflictingTlsConfiguration"),
+    TRANSPORT_REINJECTION_REQUIRED("TransportReinjectionRequired"),
+    INVALID_STALE_VALUE_BEHAVIOR("InvalidStaleValueBehavior"),
 
     IDAAS_CREDENTIAL_PROVIDER_FACTORY_NOT_INIT("IDaaSCredentialProviderFactoryNotInit"),
 
@@ -75,7 +80,12 @@ public enum ErrorCode {
 
     INVALID_SCOPE("InvalidScope"),
 
-    UNSUPPORTED_OPEN_API_TYPE("UnsupportedOpenApiType")
+    UNSUPPORTED_OPEN_API_TYPE("UnsupportedOpenApiType"),
+
+    MISSING_CLIENT_SECRET("MissingClientSecret"),
+    MISSING_PRIVATE_KEY("MissingPrivateKey"),
+    INVALID_PRIVATE_KEY("InvalidPrivateKey"),
+    CLIENT_ASSERTION_SIGNING_FAILED("ClientAssertionSigningFailed")
 
     ;
     private final String code;

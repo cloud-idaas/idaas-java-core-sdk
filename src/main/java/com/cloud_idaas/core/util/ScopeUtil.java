@@ -30,6 +30,12 @@ public class ScopeUtil {
         }
     }
 
+    /** Canonical cache key for a validated set of permissions on one resource. */
+    public static String canonicalScope(String scope) {
+        validateScope(scope);
+        return String.join(" ", new TreeSet<>(splitScope(scope)));
+    }
+
     public static List<String> splitScope(String scope) {
         return StringUtils.isEmpty(scope)
                 ? new ArrayList<>()

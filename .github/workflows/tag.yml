@@ -1,31 +1,67 @@
-name: Publish package to the Maven Central Repository
+name: Publish package to Maven Central
+
 on:
-    push:
-        tags:
-            - 'v*'
+  push:
+    tags: ["v*"]
+
+concurrency:
+  group: publish-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
 jobs:
-    build-and-deploy:
-        runs-on: ubuntu-latest
-        steps:
-            - name: Checkout code
-              uses: actions/checkout@v4
+  quality:
+    uses: ./.github/workflows/quality.yml
+  build-and-deploy:
+    needs: quality
+    environment: maven-central
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout validated source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify release tag and default branch ancestry
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          : "${DEFAULT_BRANCH:?The release event must identify the default branch}"
+          git merge-base --is-ancestor HEAD "refs/remotes/origin/$DEFAULT_BRANCH" || {
+            echo "The tagged commit must be on the default branch." >&2
+            exit 1
+          }
+          python3 - <<'PYTHON'
+          import os
+          import xml.etree.ElementTree as ET
 
-            - name: Set up JDK
-              uses: actions/setup-java@v4
-              with:
-                  distribution: 'temurin'
-                  java-version: '8'
-                  server-id: 'central'     # matches the server id in settings.xml
-                  server-username: SERVER_USERNAME
-                  server-password: SERVER_PASSWORD
-                  gpg-private-key: ${{ secrets.GPG_PRIVATE_KEY }}
-                  gpg-passphrase: MAVEN_GPG_PASSPHRASE
-                  cache: 'maven'
-
-            - name: Build and Deploy
-              run: |
-                  mvn -B clean deploy
-              env:
-                  SERVER_USERNAME: ${{ secrets.OSSRH_USERNAME }}
-                  SERVER_PASSWORD: ${{ secrets.OSSRH_PASSWORD }}
-                  MAVEN_GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+          version = ET.parse("pom.xml").getroot().findtext("{http://maven.apache.org/POM/4.0.0}version")
+          if not version or os.environ["GITHUB_REF_NAME"] != "v" + version.strip():
+              raise SystemExit("The release tag must match v followed by the project version.")
+          PYTHON
+      - name: Set up JDK and publishing credentials
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: temurin
+          java-version: "8"
+          server-id: central
+          server-username: SERVER_USERNAME
+          server-password: SERVER_PASSWORD
+          gpg-private-key: ${{ secrets.GPG_PRIVATE_KEY }}
+          gpg-passphrase: MAVEN_GPG_PASSPHRASE
+          cache: maven
+      - name: Package, sign, and deploy validated source
+        # JUnit Jupiter tests have already passed in the read-only quality job.
+        run: mvn -B -DskipTests clean deploy
+        env:
+          SERVER_USERNAME: ${{ secrets.OSSRH_USERNAME }}
+          SERVER_PASSWORD: ${{ secrets.OSSRH_PASSWORD }}
+          MAVEN_GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}

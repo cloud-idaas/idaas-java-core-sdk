@@ -1,9 +1,9 @@
 
 import com.cloud_idaas.core.factory.IDaaSCredentialProviderFactory;
 import com.cloud_idaas.core.provider.IDaaSTokenExchangeCredentialProvider;
-import com.cloud_idaas.core.util.OAuth2Constants;
+import com.cloud_idaas.core.domain.constants.OAuth2Constants;
 
-public class TokenExchangeSamples {
+public class TokenExchangeSample {
 
     public static void main(String[] args) {
 
@@ -11,7 +11,10 @@ public class TokenExchangeSamples {
         IDaaSCredentialProviderFactory.init();
 
         // The subject token to exchange
-        String subjectToken = "";
+        String subjectToken = System.getenv("IDAAS_SAMPLE_SUBJECT_TOKEN");
+        if (subjectToken == null || subjectToken.trim().isEmpty()) {
+            throw new IllegalArgumentException("Set IDAAS_SAMPLE_SUBJECT_TOKEN before running the exchange sample");
+        }
 
         //  Get Token Exchange credential provider with scope from config file
         // IDaaSTokenExchangeCredentialProvider tokenExchangeCredentialProvider =
@@ -30,6 +33,9 @@ public class TokenExchangeSamples {
                 OAuth2Constants.ACCESS_TOKEN_TYPE
         );
 
-        System.out.println(accessToken);
+        if (accessToken == null || accessToken.trim().isEmpty()) {
+            throw new IllegalStateException("No access token returned");
+        }
+        System.out.println("Access token obtained");
     }
 }

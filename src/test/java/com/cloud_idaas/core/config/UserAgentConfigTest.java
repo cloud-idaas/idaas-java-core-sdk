@@ -12,6 +12,49 @@ import static org.junit.jupiter.api.Assertions.*;
  */
 class UserAgentConfigTest {
 
+    @Test
+    void optionalOfficialRuntimeAndExplicitSuffixHaveSeparateValidation() {
+        assertEquals("Official runtime App/1", UserAgentConfig.officialUserAgent("Official runtime", "App/1"));
+        assertEquals("App/1", UserAgentConfig.officialUserAgent("Official \u00e9", "App/1"));
+        assertEquals("", UserAgentConfig.officialUserAgent("Official\r\n", null));
+        assertEquals("", UserAgentConfig.officialUserAgent(null, ""));
+        assertThrows(IllegalArgumentException.class, () -> UserAgentConfig.officialUserAgent("Official \u00e9", "bad\n"));
+    }
+
+    @Test
+    void configuredUaHelperHonorsHostnameOptOutAndCallerAlias() {
+        HttpConfiguration config = new HttpConfiguration();
+        config.setUserAgentHostname("test-host");
+        assertTrue(UserAgentConfig.getUserAgentMessage(config).contains(" hostname/test-host"));
+        config.setUserAgentHostnameEnabled(false);
+        assertFalse(UserAgentConfig.getUserAgentMessage(config).contains(" hostname/"));
+    }
+
+    @Test
+    void nullAndEmptyOptionalSourcesUseDefaultsAndLongExplicitLabelsFailEarly() {
+        assertEquals(UserAgentConfig.getUserAgentMessage(), UserAgentConfig.compose(null, null, null));
+        HttpConfiguration config = new HttpConfiguration();
+        config.setUserAgentHostname("");
+        config.setUserAgentApplicationName("");
+        assertEquals(UserAgentConfig.getUserAgentMessage(), UserAgentConfig.getUserAgentMessage(config));
+        String limit = String.join("", java.util.Collections.nCopies(255, "a"));
+        config.setUserAgentApplicationName(limit);
+        assertTrue(UserAgentConfig.getUserAgentMessage(config).contains("app/" + limit));
+        config.setUserAgentApplicationName(limit + "a");
+        assertThrows(IllegalArgumentException.class, () -> UserAgentConfig.getUserAgentMessage(config));
+        assertEquals("InvalidUserAgent", assertThrows(com.cloud_idaas.core.exception.ConfigException.class,
+                () -> HttpConfiguration.copy(config)).getErrorCode());
+    }
+
+    @Test
+    void locallyDiscoveredHostnameMustBeSafeForAnHttpHeader() {
+        assertEquals("worker-01.example", UserAgentConfig.safeHostname("worker-01.example"));
+        assertNull(UserAgentConfig.safeHostname(null));
+        assertNull(UserAgentConfig.safeHostname("bad\r\nX-Injected: yes"));
+        assertNull(UserAgentConfig.safeHostname(String.join("", java.util.Collections.nCopies(256, "x"))));
+    }
+
+
     // ==================== getUserAgentMessage 测试 ====================
 
     @Test
@@ -24,11 +67,11 @@ class UserAgentConfigTest {
     }
 
     @Test
-    @DisplayName("getUserAgentMessage: 应包含 'IDaaS core'")
+    @DisplayName("getUserAgentMessage: 应包含 'idaas-java-core-sdk'")
     void getUserAgentMessage_ShouldContainIdaasCore() {
         String userAgent = UserAgentConfig.getUserAgentMessage();
 
-        assertTrue(userAgent.contains("IDaaS core"));
+        assertTrue(userAgent.contains("idaas-java-core-sdk"));
     }
 
     @Test
@@ -52,11 +95,11 @@ class UserAgentConfigTest {
     void getUserAgentMessage_FormatShouldBeCorrect() {
         String userAgent = UserAgentConfig.getUserAgentMessage();
 
-        // 格式应为: IDaaS core/{version} Java/{java_version} OS({os_name}; {os_arch})
-        assertTrue(userAgent.startsWith("IDaaS core/"));
+        // 格式应为: idaas-java-core-sdk/{version} Java/{java_version} OS({os_name}; {os_arch})
+        assertTrue(userAgent.startsWith("idaas-java-core-sdk/"));
         assertTrue(userAgent.contains(" Java/"));
         assertTrue(userAgent.contains(" OS("));
-        assertTrue(userAgent.endsWith(")"));
+        assertTrue(userAgent.contains(")"));
     }
 
     @Test
@@ -74,27 +117,32 @@ class UserAgentConfigTest {
     @DisplayName("getUserAgentMessage: 应包含实际 Java 版本")
     void getUserAgentMessage_ShouldContainActualJavaVersion() {
         String userAgent = UserAgentConfig.getUserAgentMessage();
-        String javaVersion = System.getProperty("java.version");
+        String javaVersion = expectedRuntimeValue("java.version");
 
-        assertTrue(userAgent.contains(javaVersion));
+        assertTrue(userAgent.contains("Java/" + javaVersion));
     }
 
     @Test
     @DisplayName("getUserAgentMessage: 应包含实际操作系统名称")
     void getUserAgentMessage_ShouldContainActualOsName() {
         String userAgent = UserAgentConfig.getUserAgentMessage();
-        String osName = System.getProperty("os.name");
+        String osName = expectedRuntimeValue("os.name");
 
-        assertTrue(userAgent.contains(osName));
+        assertTrue(userAgent.contains("OS(" + osName + "; "));
     }
 
     @Test
     @DisplayName("getUserAgentMessage: 应包含实际操作系统架构")
     void getUserAgentMessage_ShouldContainActualOsArch() {
         String userAgent = UserAgentConfig.getUserAgentMessage();
-        String osArch = System.getProperty("os.arch");
+        String osArch = expectedRuntimeValue("os.arch");
 
-        assertTrue(userAgent.contains(osArch));
+        assertTrue(userAgent.contains("; " + osArch + ")"));
+    }
+
+    private static String expectedRuntimeValue(String name) {
+        String value = System.getProperty(name);
+        return value != null && value.matches("[A-Za-z0-9 ._+-]+") ? value : "unknown";
     }
 
     // ==================== Serializable 测试 ====================
@@ -154,13 +202,13 @@ class UserAgentConfigTest {
     void contentValidation_VersionFormat_ShouldBeValid() {
         String userAgent = UserAgentConfig.getUserAgentMessage();
 
-        // 提取版本部分: "IDaaS core/{version}"
-        int startIndex = userAgent.indexOf("IDaaS core/") + "IDaaS core/".length();
+        // 提取版本部分: "idaas-java-core-sdk/{version}"
+        int startIndex = userAgent.indexOf("idaas-java-core-sdk/") + "idaas-java-core-sdk/".length();
         int endIndex = userAgent.indexOf(" ", startIndex);
         String version = userAgent.substring(startIndex, endIndex);
 
-        // 版本不应为空
-        assertFalse(version.isEmpty());
+        // A packaged build must carry the filtered version, including pre-release suffixes.
+        assertTrue(version.matches("[0-9][A-Za-z0-9._+-]*"));
     }
 
     @Test

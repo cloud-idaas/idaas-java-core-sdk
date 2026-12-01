@@ -2,7 +2,7 @@
 import com.cloud_idaas.core.factory.IDaaSCredentialProviderFactory;
 import com.cloud_idaas.core.provider.IDaaSCredentialProvider;
 
-public class ObtainTokenSample{
+public class ObtainTokenSample {
 
     public static void main(String[] args) {
 
@@ -19,9 +19,12 @@ public class ObtainTokenSample{
         IDaaSCredentialProvider credentialProvider =
                 IDaaSCredentialProviderFactory.getIDaaSCredentialProvider(scope);
 
-        // perform token exchange
+        // Obtain the access token
         String accessToken = credentialProvider.getBearerToken();
 
-        System.out.println(accessToken);
+        if (accessToken == null || accessToken.trim().isEmpty()) {
+            throw new IllegalStateException("No access token returned");
+        }
+        System.out.println("Access token obtained");
     }
 }

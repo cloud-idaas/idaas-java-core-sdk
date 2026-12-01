@@ -22,7 +22,7 @@ class AwsEc2Pkcs7AttestedDocumentProviderTest {
     @BeforeEach
     void setUp() throws Exception {
         IDaaSClientConfig config = createValidTestConfig();
-        IDaaSCredentialProviderFactory.init(config);
+        IDaaSCredentialProviderFactory.configure(config);
     }
 
     private IDaaSClientConfig createValidTestConfig() {

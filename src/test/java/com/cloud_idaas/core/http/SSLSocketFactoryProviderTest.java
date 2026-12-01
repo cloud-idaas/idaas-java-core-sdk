@@ -18,6 +18,25 @@ class SSLSocketFactoryProviderTest {
     // ==================== getSSLSocketFactory 测试 ====================
 
     @Test
+    void tlsInitializationReportsAlgorithmCategoryWithoutProviderDetails() {
+        String key = "ssl.TrustManagerFactory.algorithm";
+        String original = java.security.Security.getProperty(key);
+        try {
+            java.security.Security.setProperty(key, "sensitive-fixture");
+            for (Runnable init : new Runnable[]{() -> SSLSocketFactoryProvider.getX509TrustManager(false),
+                    () -> SSLSocketFactoryProvider.getSSLSocketFactory(false)}) {
+                com.cloud_idaas.core.exception.HttpException failure = assertThrows(
+                        com.cloud_idaas.core.exception.HttpException.class, init::run);
+                assertTrue(failure.getMessage().contains("NoSuchAlgorithmException"));
+                assertFalse(failure.toString().contains("sensitive-fixture"));
+                assertNull(failure.getCause());
+            }
+        } finally {
+            java.security.Security.setProperty(key, original == null ? "PKIX" : original);
+        }
+    }
+
+    @Test
     @DisplayName("getSSLSocketFactory: unsafeIgnoreSSLCert=true 应返回非空工厂")
     void getSSLSocketFactory_UnsafeIgnoreTrue_ShouldReturnNonNullFactory() {
         SSLSocketFactory factory = SSLSocketFactoryProvider.getSSLSocketFactory(true);

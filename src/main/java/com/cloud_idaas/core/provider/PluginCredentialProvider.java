@@ -7,6 +7,11 @@ public interface PluginCredentialProvider {
 
     String getName();
 
+    /** Factory entry point. Implementations may pass this request to asynchronous workers. */
+    default IDaaSTokenResponse getCredentialForRequest(PluginCredentialRequest request) {
+        return getIDaaSCredential(request.getScope());
+    }
+
     /**
      * Obtains a credential for the requested scope.
      *

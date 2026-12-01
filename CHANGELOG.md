@@ -1,3 +1,27 @@
+version: 0.0.9-beta
+    Local development candidate. See README migration notes and docs/0.0.9-beta-verification.zh.md.
+    Authenticate the default scope at both init entry points. Add configure(config) for lazy initialization.
+    Require explicit scope, canonicalize ordinary provider permissions, and reread projected OIDC tokens on authentication.
+    Bind plugin callbacks to their provider identity and expose immutable request context to plugin workers.
+    Add LENIENT/STRICT refresh policies, background prefetch, and bounded short-token jitter.
+    Validate OAuth results and credentials, and add form-based exchange with actor and extension fields.
+    Support HTTP client injection, enterprise trust, status and request ID diagnostics, and versioned User-Agent composition.
+    Add explicit per-provider transport and clock bindings, sanitize transport and signing failures, and scope structured UA additions to a request.
+    Reuse exchange providers for equivalent permissions and use the provider clock throughout human credential refresh.
+    Allow hostname configuration in the UA helper and classify known HTTP/TLS failures with sanitized JDK type names.
+    Read the packaged Core version from /com/cloud_idaas/core/sdk-version.properties. The old root project.properties is removed.
+    Carry the callback's User-Agent components into bound plugin tasks and restore the worker context afterward.
+    Require a known future deadline for validated access-token cache entries. Report refresh failures with rate-limited, sanitized warnings.
+    Basic authentication for token acquisition and exchange sends client_id in the Basic header only.
+    Distinguish a cold-cache refresh lock timeout from a failed credential fetch.
+    Keep unrelated factory reads available while explicitly identity-bound plugin tasks run.
+    Report short HS256 keys and invalid User-Agent headers without exposing their values.
+    Require HTTPS for both user verification links in device authorization responses, including local test fixtures.
+    Support per-provider HTTP and clock injection on GCP VM and direct Basic calls with a supplied transport.
+    Bound local ECS/EC2 attestation reuse and normalize line-wrapped bare PKCS7 without rewriting PEM delimiters.
+    Validate required token exchange inputs before transport. Compile the runnable samples in the quality workflow.
+    Preserve GCP error statuses when metadata response bodies are truncated.
+
 version: 0.0.8-beta
 Unreleased
     Restore acyclic cross-thread PLUGIN provider delegation by running file-based plugin warm-up outside the factory monitor.

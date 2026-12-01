@@ -3,6 +3,7 @@ package com.cloud_idaas.core.implementation.authentication.pkcs7;
 import com.cloud_idaas.core.cache.RefreshResult;
 import com.cloud_idaas.core.domain.constants.HttpConstants;
 import com.cloud_idaas.core.exception.EncodingException;
+import com.cloud_idaas.core.exception.CredentialException;
 import com.cloud_idaas.core.http.*;
 import com.cloud_idaas.core.implementation.AbstractRefreshedCredentialProvider;
 import com.cloud_idaas.core.provider.Pkcs7AttestedDocumentProvider;
@@ -13,6 +14,8 @@ import java.io.UnsupportedEncodingException;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
+import java.time.Duration;
+import java.time.Clock;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -28,14 +31,16 @@ public class AlibabaCloudEcsAttestedDocumentProvider extends AbstractRefreshedCr
 
     private String idaasInstanceId;
 
-    private transient long signingTime = getNow();
+    private transient long signingTime;
 
     private long defaultDocumentEffectiveSeconds = 3600L;
 
-    private static final HttpClient HTTP_CLIENT = request -> HttpClientFactory.getDefaultHttpClient().send(request);
+    private final HttpClient httpClient;
 
     protected AlibabaCloudEcsAttestedDocumentProvider(AlibabaCloudEcsAttestedDocumentProviderBuilder builder) {
         super(builder);
+        this.httpClient = HttpClientFactory.forProvider(builder.httpClient);
+        this.signingTime = getNow();
         this.metaServerUrlTemplate = builder.metaServerPkcs7UrlTemplate;
         this.idaasInstanceId = builder.idaasInstanceId;
         this.defaultDocumentEffectiveSeconds = builder.defaultDocumentEffectiveSeconds;
@@ -77,15 +82,17 @@ public class AlibabaCloudEcsAttestedDocumentProvider extends AbstractRefreshedCr
     private long getNow() {
 
         // Require timestamp in unix timestamp format, unit in seconds
-        return System.currentTimeMillis() / 1000L;
+        return clock.instant().getEpochSecond();
     }
 
     @Override
     public RefreshResult<String> refreshCredential() {
         Map<String, Object> audienceValue = new HashMap<>();
         audienceValue.put("aud", this.idaasInstanceId);
-        this.signingTime = getNow();
-        audienceValue.put("signingTime", this.signingTime);
+        long signedAt = getNow();
+        long effectiveSeconds = defaultDocumentEffectiveSeconds;
+        this.signingTime = signedAt;
+        audienceValue.put("signingTime", signedAt);
         final String audienceParameterValue;
         try {
             audienceParameterValue = URLEncoder.encode(JSONUtil.toJSONString(audienceValue), StandardCharsets.UTF_8.toString());
@@ -93,25 +100,46 @@ public class AlibabaCloudEcsAttestedDocumentProvider extends AbstractRefreshedCr
             throw new EncodingException(e.getMessage(),  e);
         }
         Map<String, List<String>> tokenHeaders = new HashMap<>();
-        tokenHeaders.put(HttpConstants.X_ALIYUN_ECS_METADATA_TOKEN_TTL_SECONDS, Collections.singletonList(String.valueOf(this.defaultDocumentEffectiveSeconds)));
+        tokenHeaders.put(HttpConstants.X_ALIYUN_ECS_METADATA_TOKEN_TTL_SECONDS, Collections.singletonList(String.valueOf(effectiveSeconds)));
         HttpRequest tokenRequest = new HttpRequest.Builder()
                 .url(ECS_META_SERVER_PKCS7_TOKEN_URL)
                 .httpMethod(HttpMethod.PUT)
                 .headers(tokenHeaders)
+                .redactErrorBody(true)
                 .build();
-        HttpResponse tokenResponse = HTTP_CLIENT.send(tokenRequest);
+        HttpResponse tokenResponse = httpClient.send(tokenRequest);
         String token = tokenResponse.getBody();
+        if (token != null) token = token.trim();
+        if (StringUtil.isBlank(token)) {
+            throw new CredentialException("EmptyEcsMetadataToken", "ECS returned an empty session token");
+        }
         Map<String, List<String>> docHeaders = new HashMap<>();
         docHeaders.put(HttpConstants.X_ALIYUN_ECS_METADATA_TOKEN, Collections.singletonList(token));
         HttpRequest docRequest= new HttpRequest.Builder()
                 .url(String.format(this.metaServerUrlTemplate, audienceParameterValue))
                 .httpMethod(HttpMethod.GET)
                 .headers(docHeaders)
+                .redactErrorBody(true)
                 .build();
-        HttpResponse docResponse = HTTP_CLIENT.send(docRequest);
-        return RefreshResult.builder(docResponse.getBody())
-                .staleTime(Instant.ofEpochSecond(this.signingTime + this.defaultDocumentEffectiveSeconds))
-                .prefetchTime(Instant.ofEpochSecond(this.signingTime + this.defaultDocumentEffectiveSeconds / 2))
+        HttpResponse docResponse = httpClient.send(docRequest);
+        String document = docResponse.getBody();
+        if (StringUtil.isBlank(document)) {
+            throw new CredentialException("EmptyEcsIdentityDocument", "ECS returned an empty identity document");
+        }
+        document = document.trim();
+        if (!document.startsWith("-----BEGIN ")) {
+            // Preserve PEM delimiters and their line structure. Bare Base64 can be line-wrapped.
+            document = document.replaceAll("\\s+", "");
+        }
+        // EIAM checks the signingTime embedded in audience against the trust-source policy.
+        // Bound local reuse by the configured duration from that same signed timestamp.
+        Duration cacheLifetime = Duration.ofSeconds(effectiveSeconds);
+        Instant start = Instant.ofEpochSecond(signedAt);
+        Instant cacheDeadline = start.plus(cacheLifetime);
+        return RefreshResult.builder(document)
+                .prefetchTime(start.plus(cacheLifetime.dividedBy(2)))
+                .staleTime(cacheDeadline.minus(cacheLifetime.dividedBy(5)))
+                .expiresAt(cacheDeadline)
                 .build();
     }
 
@@ -125,6 +153,18 @@ public class AlibabaCloudEcsAttestedDocumentProvider extends AbstractRefreshedCr
         private String metaServerPkcs7UrlTemplate = ECS_META_SERVER_PKCS7_URL_TEMPLATE;
         private String idaasInstanceId;
         private long defaultDocumentEffectiveSeconds = 3600L;
+
+        private HttpClient httpClient;
+
+        public AlibabaCloudEcsAttestedDocumentProviderBuilder httpClient(HttpClient value) {
+            if (value == null) throw new IllegalArgumentException("httpClient cannot be null");
+            this.httpClient = value;
+            return this;
+        }
+
+        public AlibabaCloudEcsAttestedDocumentProviderBuilder clock(Clock value) {
+            return withClock(value);
+        }
 
         private AlibabaCloudEcsAttestedDocumentProviderBuilder() {}
 

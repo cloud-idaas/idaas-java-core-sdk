@@ -8,7 +8,8 @@ import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
-import java.text.ParseException;
+import java.time.Instant;
+import java.time.DateTimeException;
 import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.util.Map;
@@ -27,14 +28,14 @@ public class RequestUtil {
     }
 
     public static Date getUTCDate(String date) {
-        SimpleDateFormat df = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'");
-        df.setTimeZone(new SimpleTimeZone(0, "UTC"));
-
-        try {
-            return df.parse(date);
-        } catch (ParseException e) {
-            throw new CredentialException(e.getMessage(), e);
+        if (date != null) {
+            try {
+                return Date.from(Instant.parse(date));
+            } catch (DateTimeException | IllegalArgumentException ignored) {
+                // Instant.parse rejects invalid text; Date.from rejects instants outside the millisecond range.
+            }
         }
+        throw new CredentialException("InvalidExpiration", "Invalid UTC timestamp.");
     }
 
     public static String getUniqueNonce() {

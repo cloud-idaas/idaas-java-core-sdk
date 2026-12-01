@@ -7,8 +7,10 @@ import com.cloud_idaas.core.domain.constants.AuthenticationIdentityEnum;
 import com.cloud_idaas.core.domain.constants.ClientDeployEnvironmentEnum;
 import com.cloud_idaas.core.domain.constants.ErrorCode;
 import com.cloud_idaas.core.exception.ConfigException;
+import com.cloud_idaas.core.http.HttpResponse;
 import com.cloud_idaas.core.implementation.IDaaSMachineTokenExchangeCredentialProvider;
 import com.cloud_idaas.core.provider.IDaaSCredentialProvider;
+import com.cloud_idaas.core.provider.PluginCredentialRequest;
 import com.cloud_idaas.core.util.ConfigReader;
 import com.cloud_idaas.core.util.JSONUtil;
 import com.cloud_idaas.core.util.TokenAuthnMethod;
@@ -23,6 +25,7 @@ import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Collections;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -116,10 +119,10 @@ class IDaaSCredentialProviderFactoryTest {
     @DisplayName("init(): 已初始化状态下调用应直接返回")
     void init_NoArgs_WhenAlreadyInitialized_ShouldReturnImmediately() throws Exception {
         IDaaSClientConfig config = createValidTestConfig();
-        IDaaSCredentialProviderFactory.init(config);
+        IDaaSCredentialProviderFactory.configure(config);
 
         // 第二次调用应该直接返回，不抛出异常
-        assertDoesNotThrow(() -> IDaaSCredentialProviderFactory.init(config));
+        assertDoesNotThrow(() -> IDaaSCredentialProviderFactory.configure(config));
     }
 
     // ==================== init(IDaaSClientConfig) 测试 ====================
@@ -129,7 +132,7 @@ class IDaaSCredentialProviderFactoryTest {
     void init_WithValidConfig_ShouldSucceed() throws Exception {
         IDaaSClientConfig config = createValidTestConfig();
 
-        IDaaSCredentialProviderFactory.init(config);
+        IDaaSCredentialProviderFactory.configure(config);
 
         // 验证初始化状态
         Field initializedField = IDaaSCredentialProviderFactory.class.getDeclaredField("INITIALIZED");
@@ -147,8 +150,8 @@ class IDaaSCredentialProviderFactoryTest {
         IDaaSClientConfig config2 = createValidTestConfig();
         config2.setClientId("client-2");
 
-        IDaaSCredentialProviderFactory.init(config1);
-        IDaaSCredentialProviderFactory.init(config2);
+        IDaaSCredentialProviderFactory.configure(config1);
+        IDaaSCredentialProviderFactory.configure(config2);
 
         // 第二次初始化应该被忽略
         assertEquals("client-1", IDaaSCredentialProviderFactory.getClientId());
@@ -161,14 +164,14 @@ class IDaaSCredentialProviderFactoryTest {
     void reset_ThenInit_ShouldApplyNewConfig() {
         IDaaSClientConfig config1 = createValidTestConfig();
         config1.setClientId("client-1");
-        IDaaSCredentialProviderFactory.init(config1);
+        IDaaSCredentialProviderFactory.configure(config1);
         assertEquals("client-1", IDaaSCredentialProviderFactory.getClientId());
 
         IDaaSCredentialProviderFactory.reset();
 
         IDaaSClientConfig config2 = createValidTestConfig();
         config2.setClientId("client-2");
-        IDaaSCredentialProviderFactory.init(config2);
+        IDaaSCredentialProviderFactory.configure(config2);
 
         assertEquals("client-2", IDaaSCredentialProviderFactory.getClientId());
     }
@@ -176,7 +179,7 @@ class IDaaSCredentialProviderFactoryTest {
     @Test
     @DisplayName("reset: 重置后访问配置应抛出未初始化异常")
     void reset_ThenGetConfig_ShouldThrowNotInitialized() {
-        IDaaSCredentialProviderFactory.init(createValidTestConfig());
+        IDaaSCredentialProviderFactory.configure(createValidTestConfig());
 
         IDaaSCredentialProviderFactory.reset();
 
@@ -187,7 +190,7 @@ class IDaaSCredentialProviderFactoryTest {
     @Test
     @DisplayName("reset: 应清空已缓存的凭证 Provider")
     void reset_ShouldClearCachedProviders() throws Exception {
-        IDaaSCredentialProviderFactory.init(createValidTestConfig());
+        IDaaSCredentialProviderFactory.configure(createValidTestConfig());
 
         Field providersField = IDaaSCredentialProviderFactory.class.getDeclaredField("CREDENTIAL_PROVIDERS");
         providersField.setAccessible(true);
@@ -224,7 +227,7 @@ class IDaaSCredentialProviderFactoryTest {
         // In a test environment without a running server this throws, so we use ConfigReader + init(config) instead.
         String content = ConfigReader.getConfigAsString(configFile.toString());
         IDaaSClientConfig config = JSONUtil.parseObject(content, IDaaSClientConfig.class);
-        IDaaSCredentialProviderFactory.init(config);
+        IDaaSCredentialProviderFactory.configure(config);
 
         assertEquals("path-client-id", IDaaSCredentialProviderFactory.getClientId());
         assertEquals("path-instance-id", IDaaSCredentialProviderFactory.getIDaasInstanceId());
@@ -392,7 +395,7 @@ class IDaaSCredentialProviderFactoryTest {
         IDaaSClientConfig config = createValidTestConfig();
         config.setClientId("test-client-123");
 
-        IDaaSCredentialProviderFactory.init(config);
+        IDaaSCredentialProviderFactory.configure(config);
 
         assertEquals("test-client-123", IDaaSCredentialProviderFactory.getClientId());
     }
@@ -403,7 +406,7 @@ class IDaaSCredentialProviderFactoryTest {
         IDaaSClientConfig config = createValidTestConfig();
         config.setIdaasInstanceId("instance-456");
 
-        IDaaSCredentialProviderFactory.init(config);
+        IDaaSCredentialProviderFactory.configure(config);
 
         assertEquals("instance-456", IDaaSCredentialProviderFactory.getIDaasInstanceId());
     }
@@ -414,7 +417,7 @@ class IDaaSCredentialProviderFactoryTest {
         IDaaSClientConfig config = createValidTestConfig();
         config.setDeveloperApiEndpoint("https://api.test.com");
 
-        IDaaSCredentialProviderFactory.init(config);
+        IDaaSCredentialProviderFactory.configure(config);
 
         assertEquals("https://api.test.com", IDaaSCredentialProviderFactory.getDeveloperApiEndpoint());
     }
@@ -425,7 +428,7 @@ class IDaaSCredentialProviderFactoryTest {
         IDaaSClientConfig config = createValidTestConfig();
         config.setOpenApiEndpoint("https://openapi.test.com");
 
-        IDaaSCredentialProviderFactory.init(config);
+        IDaaSCredentialProviderFactory.configure(config);
 
         assertEquals("https://openapi.test.com", IDaaSCredentialProviderFactory.getOpenApiEndpoint());
     }
@@ -439,7 +442,7 @@ class IDaaSCredentialProviderFactoryTest {
         httpConfig.setReadTimeout(6000);
         config.setHttpConfiguration(httpConfig);
 
-        IDaaSCredentialProviderFactory.init(config);
+        IDaaSCredentialProviderFactory.configure(config);
 
         HttpConfiguration result = IDaaSCredentialProviderFactory.getHttpConfig();
         assertNotNull(result);
@@ -620,14 +623,16 @@ class IDaaSCredentialProviderFactoryTest {
     }
 
     @Test
-    @DisplayName("PLUGIN: 缺少 openApiEndpoint 应抛出异常")
-    void plugin_MissingOpenApiEndpoint_ShouldThrowException() {
+    @DisplayName("PLUGIN: 通用插件可省略 openApiEndpoint")
+    void plugin_MissingOpenApiEndpoint_ShouldBeAccepted() {
         IDaaSClientConfig config = createValidTestConfig();
         config.getAuthnConfiguration().setAuthnMethod(TokenAuthnMethod.PLUGIN);
         config.getAuthnConfiguration().setPluginName("test-plugin");
         config.setOpenApiEndpoint(null);
 
-        assertThrows(ConfigException.class, () -> IDaaSCredentialProviderFactory.init(config));
+        assertDoesNotThrow(() -> IDaaSCredentialProviderFactory.configure(config));
+        assertNull(IDaaSCredentialProviderFactory.getOpenApiEndpoint());
+        assertNull(new PluginCredentialRequest(config.getScope(), config).getOpenApiEndpoint());
     }
 
     // ==================== HttpConfiguration 验证测试 ====================
@@ -675,7 +680,7 @@ class IDaaSCredentialProviderFactoryTest {
         config.getHttpConfiguration().setConnectTimeout(2000);
         config.getHttpConfiguration().setReadTimeout(2000);
 
-        assertDoesNotThrow(() -> IDaaSCredentialProviderFactory.init(config));
+        assertDoesNotThrow(() -> IDaaSCredentialProviderFactory.configure(config));
     }
 
     @Test
@@ -685,7 +690,7 @@ class IDaaSCredentialProviderFactoryTest {
         config.getHttpConfiguration().setConnectTimeout(60000);
         config.getHttpConfiguration().setReadTimeout(60000);
 
-        assertDoesNotThrow(() -> IDaaSCredentialProviderFactory.init(config));
+        assertDoesNotThrow(() -> IDaaSCredentialProviderFactory.configure(config));
     }
 
     // ==================== 错误码验证测试 ====================
@@ -708,7 +713,7 @@ class IDaaSCredentialProviderFactoryTest {
         originalConfig.setClientId("original-client");
         originalConfig.setScope("original-audience|original-scope");
 
-        IDaaSCredentialProviderFactory.init(originalConfig);
+        IDaaSCredentialProviderFactory.configure(originalConfig);
 
         // 修改原始配置不应影响工厂中的配置
         originalConfig.setClientId("modified-client");
@@ -719,17 +724,24 @@ class IDaaSCredentialProviderFactoryTest {
     // ==================== NONE 认证方法测试 ====================
 
     @Test
-    @DisplayName("NONE 认证: 初始化应成功")
-    void noneAuth_Init_ShouldSucceed() throws Exception {
+    @DisplayName("NONE 认证: 可仅配置，认证初始化必须失败")
+    void noneAuth_RequiresExplicitConfigure() throws Exception {
         IDaaSClientConfig config = createValidTestConfig();
         config.getAuthnConfiguration().setAuthnMethod(TokenAuthnMethod.NONE);
-
-        IDaaSCredentialProviderFactory.init(config);
+        assertThrows(ConfigException.class, () -> IDaaSCredentialProviderFactory.init(config));
+        IDaaSCredentialProviderFactory.configure(config);
 
         Field initializedField = IDaaSCredentialProviderFactory.class.getDeclaredField("INITIALIZED");
         initializedField.setAccessible(true);
         AtomicBoolean initialized = (AtomicBoolean) initializedField.get(null);
         assertTrue(initialized.get());
+        assertEquals(config.getClientId(), IDaaSCredentialProviderFactory.getClientId());
+        ConfigException credential = assertThrows(ConfigException.class, IDaaSCredentialProviderFactory::getIDaaSCredentialProvider);
+        ConfigException exchange = assertThrows(ConfigException.class, IDaaSCredentialProviderFactory::getIDaaSTokenExchangeCredentialProvider);
+        assertEquals(ErrorCode.UNSUPPORTED_AUTHENTICATION_METHOD.getCode(), credential.getErrorCode());
+        assertEquals(credential.getErrorCode(), exchange.getErrorCode());
+        assertEquals("An explicit authentication method is required", credential.getMessage());
+        assertEquals(credential.getMessage(), exchange.getMessage());
     }
 
     // ==================== 并发安全测试 ====================
@@ -745,7 +757,7 @@ class IDaaSCredentialProviderFactoryTest {
         for (int i = 0; i < threadCount; i++) {
             threads[i] = new Thread(() -> {
                 try {
-                    IDaaSCredentialProviderFactory.init(config);
+                    IDaaSCredentialProviderFactory.configure(config);
                 } catch (Exception e) {
                     // 忽略异常，某些线程可能会因为竞态条件而失败
                 }
@@ -770,7 +782,7 @@ class IDaaSCredentialProviderFactoryTest {
     @DisplayName("getIDaaSCredentialProvider: 无效 scope 应抛出异常")
     void getIDaaSCredentialProvider_InvalidScope_ShouldThrowException() throws Exception {
         IDaaSClientConfig config = createValidTestConfig();
-        IDaaSCredentialProviderFactory.init(config);
+        IDaaSCredentialProviderFactory.configure(config);
 
         assertThrows(ConfigException.class, () -> IDaaSCredentialProviderFactory.getIDaaSCredentialProvider("invalid-scope"));
     }
@@ -779,9 +791,27 @@ class IDaaSCredentialProviderFactoryTest {
     @DisplayName("getIDaaSTokenExchangeCredentialProvider: 无效 scope 应抛出异常")
     void getIDaaSTokenExchangeCredentialProvider_InvalidScope_ShouldThrowException() throws Exception {
         IDaaSClientConfig config = createValidTestConfig();
-        IDaaSCredentialProviderFactory.init(config);
+        IDaaSCredentialProviderFactory.configure(config);
 
         assertThrows(ConfigException.class, () -> IDaaSCredentialProviderFactory.getIDaaSTokenExchangeCredentialProvider("invalid-scope"));
+    }
+
+    @Test
+    void exchangeProvidersShareCanonicalPermissionsAndSendTheCanonicalDefaultScope() {
+        IDaaSClientConfig config = createConfigWithAuthMethod(TokenAuthnMethod.CLIENT_SECRET_POST);
+        config.getAuthnConfiguration().setClientSecretEnvVarName("TEST_SECRET");
+        config.setScope("r|write r|read r|read");
+        config.getHttpConfiguration().setHttpClient(request -> {
+            assertEquals(Collections.singletonList("r|read r|write"), request.getFormBody().get("scope"));
+            return new HttpResponse(200, "{\"access_token\":\"exchanged\",\"token_type\":\"Bearer\",\"expires_in\":60,"
+                    + "\"issued_token_type\":\"urn:ietf:params:oauth:token-type:access_token\"}");
+        });
+        IDaaSCredentialProviderFactory.configure(config);
+        IDaaSMachineTokenExchangeCredentialProvider exchange = IDaaSCredentialProviderFactory.getIDaaSTokenExchangeCredentialProvider();
+        assertSame(exchange, IDaaSCredentialProviderFactory.getIDaaSTokenExchangeCredentialProvider("r|read\t r|write"));
+        assertNotSame(exchange, IDaaSCredentialProviderFactory.getIDaaSTokenExchangeCredentialProvider("r|read"));
+        exchange.setClientSecretSupplier(() -> "test-secret");
+        assertEquals("exchanged", exchange.getIssuedToken("subject", "urn:ietf:params:oauth:token-type:access_token", null));
     }
 
     // ==================== 多 Audience Scope 测试 ====================
@@ -840,7 +870,7 @@ class IDaaSCredentialProviderFactoryTest {
         config.getAuthnConfiguration().setOidcTokenFilePath(null);
         config.getAuthnConfiguration().setOidcTokenFilePathEnvVarName(null);
 
-        IDaaSCredentialProviderFactory.init(config);
+        IDaaSCredentialProviderFactory.configure(config);
 
         // 验证初始化成功
         assertTrue(true);
@@ -856,7 +886,7 @@ class IDaaSCredentialProviderFactoryTest {
         config.getAuthnConfiguration().setOidcTokenFilePath(null);
         config.getAuthnConfiguration().setOidcTokenFilePathEnvVarName("TEST_TOKEN_PATH");
 
-        IDaaSCredentialProviderFactory.init(config);
+        IDaaSCredentialProviderFactory.configure(config);
 
         // 验证初始化成功
         assertTrue(true);
@@ -868,25 +898,13 @@ class IDaaSCredentialProviderFactoryTest {
         IDaaSClientConfig config = createValidTestConfig();
         config.getAuthnConfiguration().setAuthnMethod(TokenAuthnMethod.OIDC);
         config.getAuthnConfiguration().setApplicationFederatedCredentialName("test-fed");
-        config.getAuthnConfiguration().setClientDeployEnvironment(ClientDeployEnvironmentEnum.COMMON);
-
-        IDaaSCredentialProviderFactory.init(config);
-
-        // 然后通过反射直接测试 createCredentialProvider 方法
-        Method method = IDaaSCredentialProviderFactory.class.getDeclaredMethod("createCredentialProvider", String.class);
-        method.setAccessible(true);
-
-        // 清除 providers 以强制重新创建
-        Field providersField = IDaaSCredentialProviderFactory.class.getDeclaredField("CREDENTIAL_PROVIDERS");
-        providersField.setAccessible(true);
-        @SuppressWarnings("unchecked")
-        ConcurrentMap<String, ?> providers = (ConcurrentMap<String, ?>) providersField.get(null);
-        providers.clear();
-
-        // 调用方法应该抛出异常
-        Exception exception = assertThrows(Exception.class, () -> method.invoke(null, "test|scope"));
-        assertTrue(exception.getCause() instanceof ConfigException);
-        assertTrue(exception.getCause().getMessage().contains("Unsupported client deploy environment"));
+        for (ClientDeployEnvironmentEnum environment : new ClientDeployEnvironmentEnum[]{ClientDeployEnvironmentEnum.COMMON,
+                ClientDeployEnvironmentEnum.CUSTOM, ClientDeployEnvironmentEnum.AWS_EC2, ClientDeployEnvironmentEnum.HUAWEI_CLOUD_ECS,
+                ClientDeployEnvironmentEnum.ALIBABA_CLOUD_ECS, ClientDeployEnvironmentEnum.ALIBABA_CLOUD_ECI}) {
+            config.getAuthnConfiguration().setClientDeployEnvironment(environment);
+            ConfigException error = assertThrows(ConfigException.class, () -> IDaaSCredentialProviderFactory.configure(config));
+            assertEquals(ErrorCode.UNSUPPORTED_CLIENT_DEPLOY_ENVIRONMENT.getCode(), error.getErrorCode());
+        }
     }
 
     // ==================== PKCS7 部署环境测试 ====================
@@ -899,7 +917,7 @@ class IDaaSCredentialProviderFactoryTest {
         config.getAuthnConfiguration().setApplicationFederatedCredentialName("test-fed");
         config.getAuthnConfiguration().setClientDeployEnvironment(ClientDeployEnvironmentEnum.ALIBABA_CLOUD_ECS);
 
-        IDaaSCredentialProviderFactory.init(config);
+        IDaaSCredentialProviderFactory.configure(config);
 
         // 验证初始化成功
         assertTrue(true);
@@ -913,7 +931,7 @@ class IDaaSCredentialProviderFactoryTest {
         config.getAuthnConfiguration().setApplicationFederatedCredentialName("test-fed");
         config.getAuthnConfiguration().setClientDeployEnvironment(ClientDeployEnvironmentEnum.COMMON);
 
-        ConfigException failure = assertThrows(ConfigException.class, () -> IDaaSCredentialProviderFactory.init(config));
+        ConfigException failure = assertThrows(ConfigException.class, () -> IDaaSCredentialProviderFactory.configure(config));
         assertEquals(ErrorCode.UNSUPPORTED_CLIENT_DEPLOY_ENVIRONMENT.getCode(), failure.getErrorCode());
     }
 
@@ -926,7 +944,11 @@ class IDaaSCredentialProviderFactoryTest {
         config.setHttpConfiguration(null);
 
         // null HttpConfiguration 应该通过验证
-        assertDoesNotThrow(() -> IDaaSCredentialProviderFactory.init(config));
+        assertDoesNotThrow(() -> IDaaSCredentialProviderFactory.configure(config));
+        HttpConfiguration defaults = IDaaSCredentialProviderFactory.getHttpConfig();
+        assertEquals(new HttpConfiguration().getConnectTimeout(), defaults.getConnectTimeout());
+        defaults.setConnectTimeout(4000);
+        assertEquals(new HttpConfiguration().getConnectTimeout(), IDaaSCredentialProviderFactory.getHttpConfig().getConnectTimeout());
     }
 
     // ==================== 配置验证边界测试 ====================
@@ -937,7 +959,7 @@ class IDaaSCredentialProviderFactoryTest {
         IDaaSClientConfig config = createValidTestConfig();
         config.setDeveloperApiEndpoint(null);
 
-        assertDoesNotThrow(() -> IDaaSCredentialProviderFactory.init(config));
+        assertDoesNotThrow(() -> IDaaSCredentialProviderFactory.configure(config));
     }
 
     @Test
@@ -947,6 +969,6 @@ class IDaaSCredentialProviderFactoryTest {
         config.setOpenApiEndpoint(null);
         config.getAuthnConfiguration().setAuthnMethod(TokenAuthnMethod.NONE);
 
-        assertDoesNotThrow(() -> IDaaSCredentialProviderFactory.init(config));
+        assertDoesNotThrow(() -> IDaaSCredentialProviderFactory.configure(config));
     }
 }

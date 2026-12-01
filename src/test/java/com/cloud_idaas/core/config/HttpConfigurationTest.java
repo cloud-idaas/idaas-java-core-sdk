@@ -116,7 +116,7 @@ class HttpConfigurationTest {
         HttpConfiguration source = new HttpConfiguration();
         source.setConnectTimeout(3000);
         source.setReadTimeout(6000);
-        source.setUnsafeIgnoreSSLCert(true);
+        source.disableTlsVerificationForTesting();
 
         HttpConfiguration copy = HttpConfiguration.copy(source);
 

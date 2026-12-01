@@ -31,17 +31,17 @@ class PluginCredentialProviderUtilTest {
                 PluginCredentialProviderUtil.getPluginCredentialProvider("non-existing-plugin")
         );
         assertTrue(exception.getMessage().contains("Plugin not found"));
+        assertEquals("PluginNameNotFound", exception.getErrorCode());
         assertTrue(exception.getMessage().contains("non-existing-plugin"));
     }
 
     @Test
     @DisplayName("getPluginCredentialProvider: 空字符串插件名应抛出 ConfigException")
     void getPluginCredentialProvider_WithEmptyName_ShouldThrowException() {
-        // 空字符串不是 null，但 ServiceLoader 中不会有名为 "" 的插件
-        ConfigException exception = assertThrows(ConfigException.class, () ->
-                PluginCredentialProviderUtil.getPluginCredentialProvider("")
-        );
-        assertTrue(exception.getMessage().contains("Plugin not found"));
+        for (String blank : new String[]{"", "  "}) {
+            ConfigException exception = assertThrows(ConfigException.class, () -> PluginCredentialProviderUtil.getPluginCredentialProvider(blank));
+            assertEquals("PluginNameNotFound", exception.getErrorCode());
+        }
     }
 
     // ==================== 测试用的 Mock PluginCredentialProvider ====================
@@ -100,7 +100,7 @@ class PluginCredentialProviderUtilTest {
         ConfigException exception = assertThrows(ConfigException.class, () ->
                 PluginCredentialProviderUtil.getPluginCredentialProvider("   ")
         );
-        assertTrue(exception.getMessage().contains("Plugin not found"));
+        assertEquals("PluginNameNotFound", exception.getErrorCode());
     }
 
     @Test

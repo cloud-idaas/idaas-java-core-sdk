@@ -29,7 +29,7 @@ class AwsEc2IdentityDocumentRegressionTest {
         previousClient = field("singletonOKHttpClient").get(null);
         previousConfig = field("httpConfiguration").get(null);
         IDaaSCredentialProviderFactory.reset();
-        IDaaSCredentialProviderFactory.init(config(false));
+        IDaaSCredentialProviderFactory.configure(config(false));
         field("httpConfiguration").set(null, HttpConfiguration.copy(IDaaSCredentialProviderFactory.getHttpConfig()));
     }
 
@@ -78,7 +78,7 @@ class AwsEc2IdentityDocumentRegressionTest {
         AtomicInteger calls = new AtomicInteger();
         install(Base64.getMimeEncoder(76, new byte[]{'\n'}).encodeToString(CONTENT), calls);
         IDaaSCredentialProviderFactory.reset();
-        IDaaSCredentialProviderFactory.init(config(true));
+        IDaaSCredentialProviderFactory.configure(config(true));
         assertEquals("issued", IDaaSCredentialProviderFactory.getIDaaSCredentialProvider().getCredential().getAccessToken());
         assertEquals("issued", IDaaSCredentialProviderFactory.getIDaaSTokenExchangeCredentialProvider()
                 .getCredential("subject", "urn:ietf:params:oauth:token-type:access_token", null).getAccessToken());
@@ -112,7 +112,7 @@ class AwsEc2IdentityDocumentRegressionTest {
                 assertNotNull(oauthCalls);
                 assertEquals(BASE64, request.getFormBody().get("client_assertion").get(0));
                 oauthCalls.incrementAndGet();
-                return new HttpResponse(200, "{\"access_token\":\"issued\",\"expires_in\":3600,\"expires_at\":"
+                return new HttpResponse(200, "{\"access_token\":\"issued\",\"token_type\":\"Bearer\",\"issued_token_type\":\"urn:ietf:params:oauth:token-type:access_token\",\"expires_in\":3600,\"expires_at\":"
                         + (System.currentTimeMillis() / 1000 + 3600) + "}");
             }
             assertEquals("http://169.254.169.254/latest/dynamic/instance-identity/rsa2048", request.getUrl());

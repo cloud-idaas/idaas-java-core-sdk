@@ -29,7 +29,7 @@ Add the following dependency in `pom.xml` via Maven:
     <groupId>com.cloud-idaas</groupId>
     <artifactId>idaas-java-core-sdk</artifactId>
     <!-- Please replace with the latest SDK version -->
-    <version>0.0.8-beta</version>
+    <version>0.0.9-beta</version>
 </dependency>
 ```
 
@@ -129,13 +129,13 @@ Configuration file example:
 | PKCS7 | clientDeployEnvironment | Deployment environment; supports `ALIBABA_CLOUD_ECS` and `AWS_EC2`. |
 | OIDC | applicationFederatedCredentialName | OIDC federated credential name. Federated trust source needs to be created in advance, related configuration can be referenced: Create Federated Credential.                                                                                                                                                             |
 | OIDC | clientDeployEnvironment | Deployment environment; supports `KUBERNETES`, `AWS_EKS`, `ALIBABA_CLOUD_ACK`, `GOOGLE_VM` and `COMPUTER` (reuses an initialized human interactive-login provider). |
-| OIDC | oidcTokenFilePath | Optional token path for file-backed OIDC identities. `KUBERNETES` falls back from an explicit path to `oidcTokenFilePathEnvVarName`, then `/var/run/secrets/kubernetes.io/serviceaccount/token`. EKS/ACK use their own platform variables and default paths; see “EKS configuration and factory retry” below. GCP uses metadata and COMPUTER reuses human login; neither uses this file setting. |
+| OIDC | oidcTokenFilePath | Kubernetes uses the explicit path first. If `oidcTokenFilePathEnvVarName` is configured, its variable must contain a path. Earlier versions used the default ServiceAccount file when that variable was absent. Omit both settings to use `/var/run/secrets/kubernetes.io/serviceaccount/token`. EKS and ACK have platform-specific defaults. GCP and COMPUTER do not use a file. |
 | OIDC | oidcTokenFilePathEnvVarName | Optional for file-backed Kubernetes/EKS/ACK identities only. When `oidcTokenFilePath` is absent, names the environment variable containing the token path. Missing-variable handling and subsequent fallback depend on the environment; see the path-resolution details below. |
 | PCA | applicationFederatedCredentialName | PCA federated credential name. Federated trust source needs to be created in advance, related configuration can be referenced: Create Federated Credential.                                                                                                                                                              |
 | PCA | clientX509Certificate | End certificate, format: <br>`-----BEGIN CERTIFICATE----- xxx -----END CERTIFICATE-----`                                                                                                                                                                                                                                 |
 | PCA | x509CertChains | Intermediate certificate list, multiple certificates are concatenated with newlines, format: <br>`-----BEGIN CERTIFICATE----- xxx -----END CERTIFICATE----- -----BEGIN CERTIFICATE----- xxx -----END CERTIFICATE-----`                                                                                                   |
 | PCA | privateKeyEnvVarName | Field value is the environment variable name, through which the M2M client application's Private Key is read.                                                                                                                                                                                                            |
-| PLUGIN | pluginName | pluginName is the extension plugin name, currently only supports `alibabacloudPluginCredentialProvider`, which is Alibaba Cloud OpenAPI authentication method.<br> *Configure RAM permissions, refer to [Alibaba Cloud OpenAPI Authentication](https://help.aliyun.com/zh/idaas/eiam/developer-reference/alibaba-cloud-openapi-authentication?spm=a2c4g.11186623.help-menu-111120.d_4_2_2_1.75c47c06DzCKYj&scm=20140722.H_3024776._.OR_help-T_cn~zh-V_1).                                                                                                                                                     |
+| PLUGIN | pluginName | Name of a registered ServiceLoader plugin. The Alibaba Cloud OpenAPI plugin uses `alibabacloudPluginCredentialProvider`.<br> *Configure RAM permissions, refer to [Alibaba Cloud OpenAPI Authentication](https://help.aliyun.com/zh/idaas/eiam/developer-reference/alibaba-cloud-openapi-authentication?spm=a2c4g.11186623.help-menu-111120.d_4_2_2_1.75c47c06DzCKYj&scm=20140722.H_3024776._.OR_help-T_cn~zh-V_1).                                                                                                                                                     |
 
 ## Configuration Examples
 
@@ -318,6 +318,9 @@ For complete examples, see the `samples/` directory:
 - `samples/ObtainTokenSample.java` - Get Access Token example
 
 ```java
+import com.cloud_idaas.core.factory.IDaaSCredentialProviderFactory;
+import com.cloud_idaas.core.provider.IDaaSCredentialProvider;
+
 public class ObtainTokenSample {
 
     public static void main(String[] args) {
@@ -337,7 +340,10 @@ public class ObtainTokenSample {
 
         String accessToken = credentialProvider.getBearerToken();
 
-        System.out.println(accessToken);
+        if (accessToken == null || accessToken.trim().isEmpty()) {
+            throw new IllegalStateException("No access token returned");
+        }
+        System.out.println("Access token obtained");
     }
 }
 ```
@@ -355,7 +361,7 @@ For complete examples, see the `samples/` directory:
 ```java
 import com.cloud_idaas.core.factory.IDaaSCredentialProviderFactory;
 import com.cloud_idaas.core.provider.IDaaSTokenExchangeCredentialProvider;
-import com.cloud_idaas.core.util.OAuth2Constants;
+import com.cloud_idaas.core.domain.constants.OAuth2Constants;
 
 public class TokenExchangeSample {
 
@@ -365,7 +371,10 @@ public class TokenExchangeSample {
         IDaaSCredentialProviderFactory.init();
 
         // The subject token to exchange
-        String subjectToken = "";
+        String subjectToken = System.getenv("IDAAS_SAMPLE_SUBJECT_TOKEN");
+        if (subjectToken == null || subjectToken.trim().isEmpty()) {
+            throw new IllegalArgumentException("Set IDAAS_SAMPLE_SUBJECT_TOKEN before running the exchange sample");
+        }
 
         // Get token exchange credential provider with scope from config file
         // IDaaSTokenExchangeCredentialProvider tokenExchangeCredentialProvider =
@@ -384,7 +393,10 @@ public class TokenExchangeSample {
                 OAuth2Constants.ACCESS_TOKEN_TYPE
         );
 
-        System.out.println(accessToken);
+        if (accessToken == null || accessToken.trim().isEmpty()) {
+            throw new IllegalStateException("No access token returned");
+        }
+        System.out.println("Access token obtained");
     }
 }
 ```
@@ -401,6 +413,25 @@ public class TokenExchangeSample {
 
 1. **Token Downgrading**: Exchange a token with broader permissions for a token with limited scope
 2. **Service-to-Service Access**: Pass the same user identity between services to obtain the required access token
+
+## Migrating from 0.0.8-beta to the local 0.0.9-beta candidate
+
+Build the 0.0.9-beta candidate using `mvn -Dgpg.skip=true install`. Specify a default scope explicitly. Applications that relied on the PAM default can set `"scope": "urn:cloud:idaas:pam|.all"`. Ordinary providers share one cache for equivalent sets of permissions within a configuration generation.
+Both `init(config)` and `init(path)` authenticate the default scope before returning. Provision network access, credentials and any human login before startup. Use `configure(config)` for explicit lazy initialization, then obtain the provider to authenticate.
+
+With `authnMethod: NONE`, `configure(config)` allows configuration and HTTP settings to be read. Obtaining either a credential provider or a token exchange provider requires an explicit authentication method.
+The default access-token cache policy is `LENIENT`. On a failed refresh it can return the prior credential while its expiry is known and still in the future. Set top-level `"staleValueBehavior": "STRICT"` to surface failures in the waiting phase. Background prefetch can change when the next network request occurs. Direct users of the generic `CachedResultSupplier.Builder` retain the `ALLOW` default for values without a known expiry.
+Basic token acquisition and Token Exchange send raw UTF-8 client credentials in the Authorization header. Earlier versions also sent client_id in the form body. Gateways that rely on that form field must read the client identity from the Basic header before upgrading. Configure a custom transport or enterprise CA using `HttpConfiguration.setHttpClient` or `setTrustManager`. Existing configurations with `unsafeIgnoreSSLCert=true` must migrate to a trust manager. The bean setter cannot authorize a bypass. Local tests that explicitly need it can call `disableTlsVerificationForTesting()` in code. Hostname reporting is enabled by default. Set `userAgentHostnameEnabled` to false to disable it. Optional hostname, application and deployment labels accept up to 255 ASCII label characters each. An empty label is treated as unset.
+
+HTTP transport errors now omit the original message and cause to protect credentials, including on ordinary OAuth requests. Recognized DNS, TLS handshake, and connection failures include their JDK exception category in the sanitized message. For `ClientException` and `ServerException`, use `getStatusCode()`, `getErrorCode()` and `getRequestId()` when available. The default transport reports connect and read timeouts with the error codes `Connect Timeout` and `Read Timeout`. A timeout covering the entire call or occurring before a phase is known uses `Request Timeout`.
+
+Factory-created plugins may implement `getCredentialForRequest(PluginCredentialRequest)` to pass their immutable request identity to worker threads. Legacy synchronous plugin implementations still work. During overlapping generations, ambiguous static identity reads on unrelated threads fail with `AmbiguousPluginIdentity`. A task that uses static identity getters or calls another plugin after the callback returns must be captured inside the callback with `IDaaSCredentialProviderFactory.bindPluginTask(task)` before it is submitted to an executor. An unbound task running later reads the then-current factory configuration.
+
+A bound task retains its captured identity across a reset. Other threads can read the new configuration while that task runs. If the task invokes a plugin under the old identity, unbound readers are subject to the ambiguity check for the duration of that callback. Bind each task when handing work to another executor.
+
+Use `httpClient(client)` on the machine, exchange, ECS or EC2 provider builder to bind an application-owned transport across factory resets. Reinject application-provided HTTP clients and trust managers after Java or JSON deserialization, including when restoring an older SDK. Use `clock(clock)` on these builders for deterministic time-boundary tests.
+
+The default User-Agent includes the Core repository name and artifact version. Optional httpConfiguration fields include `userAgentHostname`, `userAgentApplicationName`, `userAgentApplicationVersion` and `userAgentDeploymentEnvironment`. Set `userAgentOverride` for a full replacement. SDK wrappers can add their repository/version for the duration of a single call with `UserAgentContext.withComponents(components, operation)`.
 
 ## EKS configuration and factory retry
 
@@ -422,7 +453,7 @@ Both ordinary credentials and Token Exchange use the same EKS path resolution:
 configured path environment variable must exist and contain a nonblank value.
 ACK uses the same order with `ALIBABA_CLOUD_OIDC_TOKEN_FILE` and its own default path.
 Direct EKS/ACK builders also resolve explicit token paths before platform environment variables and platform defaults;
-blank platform variables are treated as unset. Existing Kubernetes path fallback is unchanged.
+blank platform variables are treated as unset. For Kubernetes, an explicitly named path variable must also contain a nonblank value. Projected token files are read again on each source authentication.
 
 When `identityType` is omitted it still defaults to `CLIENT`; when present it must be exactly `CLIENT` or `HUMAN`.
 Previously lowercase, unknown string or null values deserialized to null and skipped the HUMAN branch;
@@ -431,7 +462,7 @@ are now rejected during initialization. This check applies only at the factory i
 (file-based `init` and null-enum validation in `init(config)`); generic Gson deserialization is unchanged
 and still maps unknown enum names to null.
 `authnMethod` also requires an exact enum name. Invalid names could previously fail with an NPE at
-provider creation; initialization now reports a configuration error instead. Omission still keeps the `NONE` default.
+provider creation; initialization now reports a configuration error instead. Eager initialization requires an explicit authentication method.
 PKCS7/OIDC case/whitespace variants of known environment names
 receive exact-name hints without normalization or acceptance. Other authentication methods continue ignoring
 irrelevant environment fields, except for the removed `AWS_ESK` migration diagnostic.
@@ -441,12 +472,10 @@ After re-initialization, SDK OAuth and metadata requests use the new connect/rea
 Existing raw HTTP client references and in-flight requests are not forcibly closed.
 PKCS7 factory configuration accepts `ALIBABA_CLOUD_ECS` and `AWS_EC2`; other environments
 are rejected during initialization rather than failing later with a missing provider.
-Default STRICT credential caching rejects tokens past their known expiry, including refresh
-failures and lock timeouts. Direct Supplier users retain the existing ALLOW option.
 A newly fetched value already inside its prefetch window does not trigger another immediate prefetch for that version.
 It is reused until stale time, when normal refresh still runs; failed-fetch retries and hard-expiry checks remain active.
 Same-thread recursive creation of the same provider, including a scope dependency cycle, fails fast instead of self-waiting;
-acyclic delegation to a different scope remains supported. Configuration getters read a validated snapshot without waiting for file-initialization warm-up, including from plugin worker threads. Failed warm-up clears this read snapshot; subsequent reads fail until a validated retry configuration is published. A successful configuration query does not imply authentication success.
+acyclic delegation to a different scope remains supported. Configuration getters read a validated snapshot without waiting for file-initialization warm-up, including from plugin worker threads when the identity is unambiguous. Failed warm-up clears this read snapshot; subsequent reads fail until a validated retry configuration is published. A successful configuration query does not imply authentication success.
 File-based PLUGIN warm-up releases the factory monitor and supports acyclic different-scope provider delegation on existing worker threads. Provider lookup is therefore allowed during PLUGIN warm-up, as on master, and is not proof that the outer initialization has completed. Other authentication methods retain their initialization barrier.
 Concurrent `init` calls wait outside the monitor for PLUGIN warm-up to finish; callbacks must not synchronously wait for a worker calling `init`, or introduce cross-thread scope cycles. `reset` can supersede warm-up; old work cannot commit into the new generation.
 On a cold start with no successful HTTP configuration, workers may use an isolated candidate client. Failed warm-up detaches that candidate from future global lookups; raw references already obtained are not forcibly closed or revoked. When a successful HTTP configuration already exists, workers and other threads retain it until the new initialization commits. Initialization-thread timeout overrides remain thread-local. `getHttpConfig()` queries validated factory settings.

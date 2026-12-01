@@ -1,9 +1,10 @@
 package com.cloud_idaas.core.cache.strategy;
 
 import com.cloud_idaas.core.cache.PrefetchStrategy;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
+import com.cloud_idaas.core.config.UserAgentContext;
+import com.cloud_idaas.core.internal.RefreshWarning;
 
+import java.util.List;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -19,49 +20,81 @@ public class NonBlockingPrefetchStrategy implements PrefetchStrategy {
 
     private static final Semaphore CONCURRENT_REFRESH_LEASES = new Semaphore(MAX_CONCURRENT_REFRESHES);
 
-    private static final Logger LOGGER = LoggerFactory.getLogger(NonBlockingPrefetchStrategy.class);
+    private static final RefreshWarning CAPACITY_WARNING = RefreshWarning.forClass(NonBlockingPrefetchStrategy.class,
+            "Background refresh capacity reached");
+    private static final RefreshWarning SUBMISSION_WARNING = RefreshWarning.forClass(NonBlockingPrefetchStrategy.class,
+            "Background refresh submission failed");
+    private static final RefreshWarning EXECUTION_WARNING = RefreshWarning.forClass(NonBlockingPrefetchStrategy.class,
+            "Background credential refresh failed");
 
     /**
      * Global executor service for all NonBlocking instances
      */
-    private static final ThreadPoolExecutor EXECUTOR = new ThreadPoolExecutor(1, Integer.MAX_VALUE,
-            60, SECONDS,
-            new SynchronousQueue<>(),
-            new ThreadFactory() {
-                public Thread newThread(Runnable r) {
-                    Thread t = Executors.defaultThreadFactory().newThread(r);
-                    t.setName("idaas-java-core-sdk-non-blocking-refresh");
-                    return t;
-                }
-            });
+    private static final ThreadPoolExecutor EXECUTOR = createExecutor(MAX_CONCURRENT_REFRESHES);
+
+    static ThreadPoolExecutor createExecutor(int limit) {
+        // A released lease can be acquired before its worker returns to the pool.
+        // Allow every leased task to wait briefly for that handoff without blocking its caller.
+        ThreadFactory threads = Executors.defaultThreadFactory();
+        ThreadPoolExecutor executor = new ThreadPoolExecutor(limit, limit, 60, SECONDS,
+                new ArrayBlockingQueue<>(limit), task -> {
+                    Thread thread = threads.newThread(task);
+                    thread.setName("idaas-java-core-sdk-non-blocking-refresh-" + thread.getId());
+                    // A fatal task error terminates its worker. Report only its safe diagnostic category.
+                    thread.setUncaughtExceptionHandler((worker, failure) -> EXECUTION_WARNING.report(failure));
+                    thread.setDaemon(true);
+                    return thread;
+                });
+        executor.allowCoreThreadTimeOut(true);
+        return executor;
+    }
 
     private final AtomicBoolean currentlyPrefetching = new AtomicBoolean(false);
 
+    private final ExecutorService executor;
+
     public NonBlockingPrefetchStrategy() {
+        this(EXECUTOR);
+    }
+
+    NonBlockingPrefetchStrategy(ExecutorService executor) {
+        this.executor = executor;
     }
 
     @Override
     public void prefetch(Runnable valueUpdater) {
         if (!CONCURRENT_REFRESH_LEASES.tryAcquire()) {
-            LOGGER.warn("Only 100 concurrent refreshes are allowed");
+            CAPACITY_WARNING.report(null);
             return;
         }
 
         if (currentlyPrefetching.compareAndSet(false, true)) {
+            boolean submitted = false;
             try {
-                EXECUTOR.submit(() -> {
+                List<String> sources = UserAgentContext.currentComponents();
+                executor.execute(() -> {
                     try {
-                        valueUpdater.run();
+                        UserAgentContext.withComponents(sources, () -> {
+                            valueUpdater.run();
+                            return null;
+                        });
+                    } catch (RuntimeException failure) {
+                        EXECUTION_WARNING.report(failure);
                     } finally {
                         currentlyPrefetching.set(false);
                         CONCURRENT_REFRESH_LEASES.release();
                     }
                 });
-            } catch (Throwable t) {
-                currentlyPrefetching.set(false);
-                CONCURRENT_REFRESH_LEASES.release();
+                submitted = true;
+            } catch (RuntimeException | LinkageError failure) {
+                SUBMISSION_WARNING.report(failure);
+            } finally {
+                if (!submitted) {
+                    currentlyPrefetching.set(false);
+                    CONCURRENT_REFRESH_LEASES.release();
+                }
             }
-        } else{
+        } else {
             CONCURRENT_REFRESH_LEASES.release();
         }
     }

@@ -4,13 +4,21 @@ import com.cloud_idaas.core.config.HttpConfiguration;
 import com.cloud_idaas.core.config.IDaaSClientConfig;
 import com.cloud_idaas.core.config.IdentityAuthenticationConfiguration;
 import com.cloud_idaas.core.credential.IDaaSTokenResponse;
+import com.cloud_idaas.core.domain.constants.AuthenticationIdentityEnum;
 import com.cloud_idaas.core.domain.constants.ErrorCode;
 import com.cloud_idaas.core.domain.constants.ClientDeployEnvironmentEnum;
 import com.cloud_idaas.core.domain.constants.HttpConstants;
 import com.cloud_idaas.core.exception.CacheException;
 import com.cloud_idaas.core.exception.ConfigException;
 
+import java.util.EnumSet;
+import java.util.Set;
+
 public class ValidatorUtil {
+
+    private static final Set<ClientDeployEnvironmentEnum> OIDC_ENVIRONMENTS = EnumSet.of(
+            ClientDeployEnvironmentEnum.KUBERNETES, ClientDeployEnvironmentEnum.AWS_EKS, ClientDeployEnvironmentEnum.ALIBABA_CLOUD_ACK,
+            ClientDeployEnvironmentEnum.GOOGLE_VM, ClientDeployEnvironmentEnum.COMPUTER);
 
     public static void validateConfigNotBlank(String s, String errorCode, String errorMessage) {
         if (StringUtil.isBlank(s)){
@@ -51,6 +59,7 @@ public class ValidatorUtil {
         if (authnConfiguration == null) {
             throw new ConfigException(ErrorCode.AUTHN_CONFIGURATION_NOT_FOUND.getCode(), "Authn Configuration not found.");
         }
+        validateConfigNotNull(authnConfiguration.getIdentityType(), "InvalidAuthenticationIdentity", "identityType is required.");
         TokenAuthnMethod authnMethod = authnConfiguration.getAuthnMethod();
         if (TokenAuthnMethod.CLIENT_SECRET_BASIC == authnMethod  || TokenAuthnMethod.CLIENT_SECRET_POST == authnMethod
             || TokenAuthnMethod.CLIENT_SECRET_JWT == authnMethod) {
@@ -65,6 +74,15 @@ public class ValidatorUtil {
             validateConfigNotNull(authnConfiguration.getClientDeployEnvironment(), ErrorCode.CLIENT_DEPLOY_ENVIRONMENT_NOT_FOUND.getCode(),
                     "Client Deploy Environment not found."
             );
+            if (authnMethod == TokenAuthnMethod.OIDC && !OIDC_ENVIRONMENTS.contains(authnConfiguration.getClientDeployEnvironment())) {
+                throw new ConfigException(ErrorCode.UNSUPPORTED_CLIENT_DEPLOY_ENVIRONMENT.getCode(),
+                        "Unsupported OIDC deployment environment: " + authnConfiguration.getClientDeployEnvironment());
+            }
+            if (authnMethod == TokenAuthnMethod.OIDC
+                    && authnConfiguration.getClientDeployEnvironment() == ClientDeployEnvironmentEnum.COMPUTER
+                    && authnConfiguration.getIdentityType() != AuthenticationIdentityEnum.HUMAN) {
+                throw new ConfigException("InvalidAuthenticationIdentity", "COMPUTER OIDC requires HUMAN identity");
+            }
             if (authnMethod == TokenAuthnMethod.PKCS7
                     && authnConfiguration.getClientDeployEnvironment() != ClientDeployEnvironmentEnum.ALIBABA_CLOUD_ECS
                     && authnConfiguration.getClientDeployEnvironment() != ClientDeployEnvironmentEnum.AWS_EC2) {
@@ -81,8 +99,6 @@ public class ValidatorUtil {
             validateConfigNotBlank(authnConfiguration.getPrivateKeyEnvVarName(), ErrorCode.PRIVATE_KEY_ENV_VAR_NAME_NOT_FOUND.getCode(),
                     "Private Key Env Var Name not found.");
         } else if (TokenAuthnMethod.PLUGIN == authnMethod) {
-            validateConfigNotBlank(idaasClientConfig.getOpenApiEndpoint(), ErrorCode.OPEN_API_ENDPOINT_NOT_FOUND.getCode(),
-                    "Open Api Endpoint not found.");
             validateConfigNotBlank(authnConfiguration.getPluginName(), ErrorCode.PLUGIN_NAME_NOT_FOUND.getCode(),
                     "Plugin Name not found.");
         }
@@ -100,7 +116,7 @@ public class ValidatorUtil {
     }
 
     public static void validateLocalToken(IDaaSTokenResponse localToken) {
-        if (!StringUtil.equals(localToken.getTokenType(), HttpConstants.BEARER)){
+        if (!HttpConstants.BEARER.equalsIgnoreCase(localToken.getTokenType())){
             throw new CacheException(ErrorCode.INVALID_TOKEN_TYPE.getCode(), String.format("Invalid local token type: %s.", localToken.getTokenType()));
         }
         validateTokenNotNull(localToken.getAccessToken(), ErrorCode.ACCESS_TOKEN_NOT_FOUND.getCode(), "Access Token not found.");

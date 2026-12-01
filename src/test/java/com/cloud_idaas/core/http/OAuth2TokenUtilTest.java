@@ -52,7 +52,7 @@ class OAuth2TokenUtilTest {
     @Test
     @DisplayName("字段: DEFAULT_GRANT_TYPE 应为 private static final")
     void field_DefaultGrantType_ShouldBePrivateStaticFinal() throws NoSuchFieldException {
-        Field field = OAuth2TokenUtil.class.getDeclaredField("DEFAULT_GRANT_TYPE");
+        Field field = OAuth2TokenClient.class.getDeclaredField("DEFAULT_GRANT_TYPE");
         assertTrue(Modifier.isPrivate(field.getModifiers()));
         assertTrue(Modifier.isStatic(field.getModifiers()));
         assertTrue(Modifier.isFinal(field.getModifiers()));
@@ -61,7 +61,7 @@ class OAuth2TokenUtilTest {
     @Test
     @DisplayName("字段: AUTHORIZATION_PENDING 应为 private static final")
     void field_AuthorizationPending_ShouldBePrivateStaticFinal() throws NoSuchFieldException {
-        Field field = OAuth2TokenUtil.class.getDeclaredField("AUTHORIZATION_PENDING");
+        Field field = OAuth2TokenClient.class.getDeclaredField("AUTHORIZATION_PENDING");
         assertTrue(Modifier.isPrivate(field.getModifiers()));
         assertTrue(Modifier.isStatic(field.getModifiers()));
         assertTrue(Modifier.isFinal(field.getModifiers()));
@@ -70,16 +70,16 @@ class OAuth2TokenUtilTest {
     @Test
     @DisplayName("字段: SLOW_DOWN 应为 private static final")
     void field_SlowDown_ShouldBePrivateStaticFinal() throws NoSuchFieldException {
-        Field field = OAuth2TokenUtil.class.getDeclaredField("SLOW_DOWN");
+        Field field = OAuth2TokenClient.class.getDeclaredField("SLOW_DOWN");
         assertTrue(Modifier.isPrivate(field.getModifiers()));
         assertTrue(Modifier.isStatic(field.getModifiers()));
         assertTrue(Modifier.isFinal(field.getModifiers()));
     }
 
     @Test
-    @DisplayName("字段: HTTP_CLIENT 应为 private static final")
+    @DisplayName("字段: 默认令牌客户端应为 private static final")
     void field_HttpClient_ShouldBePrivateStaticFinal() throws NoSuchFieldException {
-        Field field = OAuth2TokenUtil.class.getDeclaredField("HTTP_CLIENT");
+        Field field = OAuth2TokenUtil.class.getDeclaredField("DEFAULT");
         assertTrue(Modifier.isPrivate(field.getModifiers()));
         assertTrue(Modifier.isStatic(field.getModifiers()));
         assertTrue(Modifier.isFinal(field.getModifiers()));
@@ -403,12 +403,9 @@ class OAuth2TokenUtilTest {
 
     @Test
     @DisplayName("方法数量: postTokenEndpoint 应为私有方法")
-    void method_PostTokenEndpoint_ShouldBePrivate() {
-        Method[] methods = OAuth2TokenUtil.class.getDeclaredMethods();
-        long postTokenEndpointCount = Arrays.stream(methods)
-                .filter(m -> m.getName().equals("postTokenEndpoint"))
-                .count();
-        assertEquals(1, postTokenEndpointCount);
+    void method_PostTokenEndpointSupportsExplicitHttpClient() throws NoSuchMethodException {
+        assertTrue(Modifier.isPublic(OAuth2TokenUtil.class.getMethod("postTokenEndpoint",
+                Map.class, String.class, HttpClient.class).getModifiers()));
     }
 
     // ==================== ClientAssertionType 常量测试 ====================

@@ -1,12 +1,15 @@
 package com.cloud_idaas.core.implementation.authentication.oidc;
 
 import com.cloud_idaas.core.cache.RefreshResult;
+import com.cloud_idaas.core.config.HttpConfiguration;
 import com.cloud_idaas.core.config.IDaaSClientConfig;
 import com.cloud_idaas.core.config.IdentityAuthenticationConfiguration;
 import com.cloud_idaas.core.domain.constants.AuthenticationIdentityEnum;
 import com.cloud_idaas.core.domain.constants.ClientDeployEnvironmentEnum;
 import com.cloud_idaas.core.domain.constants.HttpConstants;
 import com.cloud_idaas.core.exception.CredentialException;
+import com.cloud_idaas.core.exception.ClientException;
+import com.cloud_idaas.core.exception.ServerException;
 import com.cloud_idaas.core.factory.IDaaSCredentialProviderFactory;
 import com.cloud_idaas.core.implementation.AbstractRefreshedCredentialProvider;
 import com.cloud_idaas.core.provider.OidcTokenProvider;
@@ -34,19 +37,67 @@ class GcpVmOidcTokenProviderTest {
 
     @BeforeAll
     static void initializeFactory() {
-        IDaaSCredentialProviderFactory.init(createValidTestConfig());
+        IDaaSCredentialProviderFactory.configure(createValidTestConfig());
+    }
+
+    @Test void injectedTransportKeepsLegacyNumericStatusWithoutLeakingArbitraryCodes() {
+        AtomicReference<RuntimeException> failure = new AtomicReference<>();
+        HttpConfiguration http = new HttpConfiguration();
+        http.setHttpClient(request -> { throw failure.get(); });
+        IDaaSClientConfig config = createValidTestConfig();
+        config.setHttpConfiguration(http);
+        IDaaSCredentialProviderFactory.reset();
+        try {
+            IDaaSCredentialProviderFactory.configure(config);
+            GcpVmOidcTokenProvider provider = GcpVmOidcTokenProvider.builder().audience("test").build();
+            failure.set(new ClientException("403", "sensitive"));
+            assertEquals("GCP metadata request failed with HTTP status 403",
+                    assertThrows(CredentialException.class, provider::refreshCredential).getMessage());
+            failure.set(new ServerException("503", "sensitive"));
+            assertEquals("GCP metadata request failed with HTTP status 503",
+                    assertThrows(CredentialException.class, provider::refreshCredential).getMessage());
+            failure.set(new ClientException(429, "403", "sensitive", null));
+            assertEquals("GCP metadata request failed with HTTP status 429",
+                    assertThrows(CredentialException.class, provider::refreshCredential).getMessage());
+            failure.set(new ClientException("sensitive", "sensitive"));
+            assertEquals("GCP metadata request failed",
+                    assertThrows(CredentialException.class, provider::refreshCredential).getMessage());
+        } finally {
+            IDaaSCredentialProviderFactory.reset();
+            initializeFactory();
+        }
+    }
+
+    @Test void explicitClockAndTransportGovernMetadataValidationAndCaching() {
+        java.time.Clock clock = java.time.Clock.fixed(Instant.parse("2001-01-01T00:00:00Z"), java.time.ZoneOffset.UTC);
+        long now = clock.instant().getEpochSecond();
+        String valid = createUnsignedJwt(now + 3600);
+        AtomicInteger calls = new AtomicInteger();
+        GcpVmOidcTokenProvider configured = GcpVmOidcTokenProvider.builder().audience("gcp-test").clock(clock)
+                .httpClient(request -> {
+                    calls.incrementAndGet();
+                    assertTrue(request.isRedactErrorBody());
+                    return new com.cloud_idaas.core.http.HttpResponse(200, valid);
+                }).build();
+        assertEquals(valid, configured.getOidcToken());
+        assertEquals(valid, configured.getOidcToken());
+        assertEquals(1, calls.get());
+        GcpVmOidcTokenProvider expired = GcpVmOidcTokenProvider.builder().audience("gcp-test").clock(clock)
+                .httpClient(request -> new com.cloud_idaas.core.http.HttpResponse(200, createUnsignedJwt(now))).build();
+        assertEquals("ExpiredGcpIdentityToken", assertThrows(CredentialException.class, expired::refreshCredential).getErrorCode());
     }
 
     @Test void defaultHttpErrorsDoNotExposeMetadataBodyInPublicException() throws Exception {
-        for (int variant = 0; variant < 4; variant++) {
+        for (int variant = 0; variant < 6; variant++) {
             final int status = variant % 2 == 0 ? 403 : 503;
             final boolean json = variant >= 2;
+            final boolean truncated = variant >= 4;
             String marker = "synthetic-sensitive-metadata-error-" + status;
             String body = json ? "{\"error\":\"" + marker + "\",\"error_description\":\"" + marker + "\"}" : marker;
             HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
             server.createContext("/identity", exchange -> {
                 byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
-                exchange.sendResponseHeaders(status, bytes.length);
+                exchange.sendResponseHeaders(status, truncated ? bytes.length + 32 : bytes.length);
                 exchange.getResponseBody().write(bytes); exchange.close();
             });
             server.start();

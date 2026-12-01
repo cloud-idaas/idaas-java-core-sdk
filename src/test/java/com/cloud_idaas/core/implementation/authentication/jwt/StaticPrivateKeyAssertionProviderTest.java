@@ -1,5 +1,6 @@
 package com.cloud_idaas.core.implementation.authentication.jwt;
 
+import com.cloud_idaas.core.exception.CredentialException;
 import com.cloud_idaas.core.provider.JwtClientAssertionProvider;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.DisplayName;
@@ -17,6 +18,15 @@ import static org.junit.jupiter.api.Assertions.*;
  * StaticPrivateKeyAssertionProvider 单元测试
  */
 class StaticPrivateKeyAssertionProviderTest {
+    @Test
+    void invalidPemProducesSanitizedCredentialError() {
+        CredentialException error = assertThrows(CredentialException.class,
+                () -> new StaticPrivateKeyAssertionProvider("invalid-private-marker"));
+        assertEquals("InvalidPrivateKey", error.getErrorCode());
+        assertNull(error.getCause());
+        assertFalse(error.getMessage().contains("invalid-private-marker"));
+    }
+
 
     private static final String TEST_CLIENT_ID = "test-client-id";
     private static final String TEST_TOKEN_ENDPOINT = "https://example.com/token";
