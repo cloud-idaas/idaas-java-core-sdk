@@ -19,6 +19,7 @@ public final class RefreshResult<T> {
     private final Instant prefetchTime;
     private final Instant expiresAt;
     private final boolean resolvedTokenLifetime;
+    private final boolean preserveRefreshTimes;
 
     /**
      * Constructs a new RefreshResult instance
@@ -36,11 +37,17 @@ public final class RefreshResult<T> {
     }
 
     private RefreshResult(T value, Instant staleTime, Instant prefetchTime, Instant expiresAt, boolean resolvedTokenLifetime) {
+        this(value, staleTime, prefetchTime, expiresAt, resolvedTokenLifetime, false);
+    }
+
+    private RefreshResult(T value, Instant staleTime, Instant prefetchTime, Instant expiresAt,
+                          boolean resolvedTokenLifetime, boolean preserveRefreshTimes) {
         this.value = value;
         this.staleTime = staleTime;
         this.prefetchTime = prefetchTime;
         this.expiresAt = expiresAt;
         this.resolvedTokenLifetime = resolvedTokenLifetime;
+        this.preserveRefreshTimes = preserveRefreshTimes;
     }
 
     /** Schedules a token whose absolute deadline was validated at its token endpoint request. */
@@ -77,6 +84,8 @@ public final class RefreshResult<T> {
     }
 
     boolean hasResolvedTokenLifetime() { return resolvedTokenLifetime; }
+
+    boolean preservesRefreshTimes() { return preserveRefreshTimes; }
 
     /** Hard expiration bound captured by the cache, independent of refresh jitter. */
     Instant getExpiresAt() { return expiresAt; }
@@ -118,6 +127,7 @@ public final class RefreshResult<T> {
         }
         RefreshResult<?> that = (RefreshResult<?>) o;
         return resolvedTokenLifetime == that.resolvedTokenLifetime &&
+                preserveRefreshTimes == that.preserveRefreshTimes &&
                 Objects.equals(value, that.value) &&
                 Objects.equals(staleTime, that.staleTime) &&
                 Objects.equals(prefetchTime, that.prefetchTime) &&
@@ -126,7 +136,7 @@ public final class RefreshResult<T> {
 
     @Override
     public int hashCode() {
-        return Objects.hash(value, staleTime, prefetchTime, expiresAt, resolvedTokenLifetime);
+        return Objects.hash(value, staleTime, prefetchTime, expiresAt, resolvedTokenLifetime, preserveRefreshTimes);
     }
 
     @Override
@@ -148,6 +158,7 @@ public final class RefreshResult<T> {
         private Instant staleTime;
         private Instant prefetchTime;
         private Instant expiresAt;
+        private boolean preserveRefreshTimes;
 
         private RefreshResultBuilder(T  value) {
             this.value = value;
@@ -169,6 +180,14 @@ public final class RefreshResult<T> {
             return this;
         }
 
-        public RefreshResult<T> build() {return new RefreshResult<>(value, staleTime, prefetchTime, expiresAt);}
+        /** Uses the refresh deadlines without adding a random delay. */
+        public RefreshResultBuilder<T> preserveRefreshTimes() {
+            this.preserveRefreshTimes = true;
+            return this;
+        }
+
+        public RefreshResult<T> build() {
+            return new RefreshResult<>(value, staleTime, prefetchTime, expiresAt, false, preserveRefreshTimes);
+        }
     }
 }

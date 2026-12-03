@@ -234,8 +234,12 @@ public class CachedResultSupplier<T> implements Supplier<T> {
             }
         }
 
-        staleTime = staleTime == null ? expiry : jitterTime(staleTime, expiry);
-        if (prefetchTime != null) {
+        if (staleTime == null) {
+            staleTime = expiry;
+        } else if (!refreshedValue.preservesRefreshTimes()) {
+            staleTime = jitterTime(staleTime, expiry);
+        }
+        if (prefetchTime != null && !refreshedValue.preservesRefreshTimes()) {
             prefetchTime = jitterTime(prefetchTime, staleTime);
         }
 
